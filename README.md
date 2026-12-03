@@ -29,8 +29,8 @@ The download contains no game data: you copy the folders from your own install o
 | Magic Town (Makin' Magic) | The game's messages |
 | ![Gameplay modifiers](screenshots/13-gameplay-modifiers.jpg) | ![The controls guide, buttons](screenshots/14-controls-buttons.png) |
 | Optional gameplay modifiers | The controls guide: what every button does |
-| ![The controls guide, touch screen](screenshots/15-controls-touch.png) |  |
-| The controls guide: taps, holds and gestures |  |
+| ![The controls guide, touch screen](screenshots/15-controls-touch.png) | ![Vacation Island's map](screenshots/16-vacation-island-map.jpg) |
+| The controls guide: taps, holds and gestures | Vacation Island's map |
 
 All taken on a PS Vita, at its own 960 × 544.
 
