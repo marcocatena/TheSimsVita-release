@@ -7,6 +7,7 @@
  * the animation update in entities/VMAvatar.cs).
  */
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -108,6 +109,36 @@ void Entity::tick_animations(Vm *vm)
                 right_hand = std::atoi(v->c_str());
             if (const std::string *v = e.get("lefthand"))
                 left_hand = std::atoi(v->c_str());
+            // What the animation itself puts in a hand or on the body, and takes away again: "dress" and "undress"
+            // with a suit's name. The street player's saxophone is one: a2o-sax-start has "dress = sax-hand" at
+            // 200 ms and nothing in his code names it; so are the ball of a game of fetch, the coin of a magic
+            // trick, the card of a pet's lesson, the wand at its charger: 730 dress and 686 undress events in the
+            // game's animations. The exe's event handler has both (0x57c6cd on: the person's methods at +0xd8 and
+            // +0xdc, with the name). Ours acted on neither, so the thing was never drawn ("playing his saxophone
+            // in the old town but there is no saxophone in his hands": the owner, 2026-12-01). They go on the same
+            // list as the suits an object's code puts on (change_suit), which the drawing adds to the look.
+            // TS_ANIM_DRESS=1: acted on. Off without it, until it has been seen in play: found at the day's end,
+            // one animation pictured on the PC, and every one of those events would change at once.
+            static const bool dress_on = TS_ENV("TS_ANIM_DRESS") != nullptr;
+            if (dress_on && person) {
+                auto worn = [&](const std::string &name) {
+                    return std::find_if(accessories.begin(), accessories.end(), [&](const std::string &a) {
+                        return a.size() == name.size() &&
+                               std::equal(a.begin(), a.end(), name.begin(), [](char x, char y) { return std::tolower(uint8_t(x)) == std::tolower(uint8_t(y)); });
+                    });
+                };
+                if (const std::string *v = e.get("dress"); v && !v->empty() && worn(*v) == accessories.end()) {
+                    accessories.push_back(*v);
+                    if (TS_ENV("TS_ANIM_EVENTS") || TS_ENV("TS_SUITS"))
+                        std::printf("[anim] #%d %s dress %s\n", id, s.anim->name.c_str(), v->c_str());
+                }
+                if (const std::string *v = e.get("undress"); v && !v->empty())
+                    if (auto it = worn(*v); it != accessories.end()) {
+                        accessories.erase(it);
+                        if (TS_ENV("TS_ANIM_EVENTS") || TS_ENV("TS_SUITS"))
+                            std::printf("[anim] #%d %s undress %s\n", id, s.anim->name.c_str(), v->c_str());
+                    }
+            }
         };
         if (!s.backwards) {
             while (s.next_event < events.size() && float(events[s.next_event].time_ms) <= now)
@@ -205,12 +236,24 @@ void Entity::set_position(int16_t nx, int16_t ny, int8_t nlevel)
     x16 = nx;
     y16 = ny;
     level = nlevel;
-    for (Entity *s : slots)   // what it holds goes with it
-        if (s) {
-            s->x16 = nx;
-            s->y16 = ny;
-            s->level = nlevel;
+    // What it holds goes with it, and what that holds in turn (the plates on a tray on a table moved): the
+    // exe's set position calls itself for each slot's object (FUN_0053d4d0). Ours went one level down.
+    // TS_SURFACE_TURN_OLD=1: one level, as before.
+    static const bool deep_old = TS_ENV("TS_SURFACE_TURN_OLD") != nullptr;
+    struct Carry {
+        static void down(Entity &holder, int16_t x, int16_t y, int8_t level, int depth)
+        {
+            for (Entity *s : holder.slots)
+                if (s) {
+                    s->x16 = x;
+                    s->y16 = y;
+                    s->level = level;
+                    if (depth < 4 && !s->slots.empty() && !deep_old)
+                        down(*s, x, y, level, depth + 1);
+                }
         }
+    };
+    Carry::down(*this, nx, ny, nlevel, 0);
 }
 
 // A part's offset in its object, turned with it (FreeSims VMMultitileGroup).

@@ -1294,7 +1294,12 @@ void Engine::music(int mode)
     auto thread = std::make_unique<Thread>(*this);
     thread->station = thread->music = true;
     thread->files = station_files(data_->root, st->second, random_);
-    thread->volume = 0.6f;
+    // A mode's music at the music slider's own level, as the exe's: its slider's step is handed straight to the
+    // mode players (sims.c, the options' case 0x25: the players at +0x11c .. +0x128 take DAT_009930a4's value).
+    // Ours had 0.6 of it, a guess from before the loudness line: under the line 0.6 is 16 dB down, and the music
+    // was "really quiet compared to the sound effects even at the music volumes loudest" (the user, 2026-11-25).
+    // TS_MUSIC_VOLUME_OLD=1 (or the old law): 0.6.
+    thread->volume = TS_ENV("TS_SOUND_LAW_OLD") || TS_ENV("TS_MUSIC_VOLUME_OLD") ? 0.6f : 1.0f;
     thread->group = kMusic;
     thread->g = data_->groups.empty() ? nullptr : &data_->groups[0];
     if (thread->files.empty())

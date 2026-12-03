@@ -19,6 +19,10 @@
 #include <cstdlib>
 
 #include "core/env.h"
+#include "files/chunks.h"
+
+#include <map>
+#include <mutex>
 #include "files/iff.h"
 #include "files/install.h"
 #include "ui/lang.h"
@@ -119,7 +123,50 @@ const char *catalog_category_name(int category)
     return category >= 0 && category < kCatalogCategories ? kNames[category] : "Other";
 }
 
+namespace {
+// The names kept once read, by the language shown and the category or room (UIText.iff is 2.2 MB, read whole: entering
+// buy mode read it every time for them, ~360 ms of the Vita's frame, the 2026-11-28 soak). TS_CATALOG_NAMES_OLD=1: read
+// each time, as before.
+std::mutex g_names_lock;
+std::map<std::pair<int, int>, CatalogNames> g_names_kept;
+std::map<std::pair<int, int>, std::string> g_rooms_kept;
+CatalogNames catalog_names_read(Content &content, int category);
+std::string catalog_room_name_read(Content &content, int room);
+} // namespace
+
 CatalogNames catalog_names(Content &content, int category)
+{
+    if (TS_ENV("TS_CATALOG_NAMES_OLD"))
+        return catalog_names_read(content, category);
+    const auto key = std::make_pair(int(text_language()), category);
+    {
+        std::lock_guard<std::mutex> hold(g_names_lock);
+        if (auto it = g_names_kept.find(key); it != g_names_kept.end())
+            return it->second;
+    }
+    CatalogNames read = catalog_names_read(content, category);
+    std::lock_guard<std::mutex> hold(g_names_lock);
+    return g_names_kept[key] = read;
+}
+
+std::string catalog_room_name(Content &content, int room)
+{
+    if (TS_ENV("TS_CATALOG_NAMES_OLD"))
+        return catalog_room_name_read(content, room);
+    const auto key = std::make_pair(int(text_language()), room);
+    {
+        std::lock_guard<std::mutex> hold(g_names_lock);
+        if (auto it = g_rooms_kept.find(key); it != g_rooms_kept.end())
+            return it->second;
+    }
+    std::string read = catalog_room_name_read(content, room);
+    std::lock_guard<std::mutex> hold(g_names_lock);
+    return g_rooms_kept[key] = read;
+}
+
+namespace {
+
+CatalogNames catalog_names_read(Content &content, int category)
 {
     CatalogNames out;
     out.category = catalog_category_name(category);
@@ -165,6 +212,28 @@ CatalogNames catalog_names(Content &content, int category)
             *field = *s;
     return out;
 }
+
+std::string catalog_room_name_read(Content &content, int room)
+{
+    static const char *const kEnglish[kCatalogRooms] = { "Living Room", "Dining Room", "Bedroom", "Study",
+                                                         "Kitchen", "Bathroom", "Outside", "Miscellaneous" };
+    if (room < 0 || room >= kCatalogRooms)
+        return "Other";
+    std::string out = kEnglish[room];
+    const FileRef *ref = content.file("uitext.iff");
+    const LoadedIff *file = ref ? content.load(*ref) : nullptr;
+    if (!file)
+        return out;
+    StringTable t;
+    std::string err;
+    if (const IffChunk *c = file->iff.find("STR#", 150))
+        parse_str(file->body(*c), c->size, t, err);
+    if (const std::string *s = t.get(size_t(room)); s && !s->empty())
+        out = *s;
+    return out;
+}
+
+} // namespace
 
 int catalog_area(const Vm &vm)
 {
@@ -709,6 +778,18 @@ bool Vm::hold_existing(Entity *obj, std::string &why)
     return true;
 }
 
+int Vm::held_turn_of(const Entity &e, int direction) const
+{
+    static const bool turn_old = TS_ENV("TS_SURFACE_TURN_OLD") != nullptr;
+    if (turn_old || !held.obj || held.bought || !e.container || e.person || !e.group.empty() ||
+        e.value(VarRotationNotches) != 2)
+        return 0;
+    const Entity *on = e.container;
+    if (on != held.obj && std::find(held.obj->group.begin(), held.obj->group.end(), on) == held.obj->group.end())
+        return 0;
+    return ((direction & 6) - (held.from_direction & 6)) & 7;
+}
+
 bool Vm::place_held(int tx, int ty, int level, int direction, std::string &why)
 {
     edits++;
@@ -773,6 +854,20 @@ bool Vm::place_held(int tx, int ty, int level, int direction, std::string &why)
         lot_edited();
     }
     direction &= 6;
+    // What rests on it turns with it. The exe turns each one-tile thing in the slots of the object in hand, at
+    // every quarter turn of it, by that thing's own turn (the cursor's turn, FUN_00634240, sims.c 441310 on:
+    // each slot's object that is one tile and whose rotation notches, object data 23, are 2), so a lamp on a
+    // table keeps its place and its facing AS SEEN FROM THE TABLE. Ours carried the place (the slot's offset is
+    // turned by the surface's facing as it is drawn) and never the facing: the things on a table turned round
+    // stood as they had ("objects on a surface do not turn when the surface is rotated": the owner, 2026-12-02).
+    // Done here, once, by the whole turn from where it was lifted: held.from_direction, not the object's own
+    // direction, which the viewer has already set to the facing in hand. Put back where it was (drop_held):
+    // no turn, nothing to undo. TS_SURFACE_TURN_OLD=1: the facings left, as before.
+    for (Entity *part : parts_of(obj))
+        for (Entity *s : part->slots)
+            if (s)
+                if (const int turn = held_turn_of(*s, direction))
+                    s->direction = (s->direction + turn) & 7;
     if (onto) {
         obj->direction = direction;
         onto->place_in_slot(obj, 0);
@@ -1040,7 +1135,7 @@ int Vm::architecture_price(int kind, uint16_t pattern) const
         return t;
     };
     if (floor_price.empty())
-        for (const BuildItem &b : build_mode_catalog(content)) {
+        for (const BuildItem &b : TS_ENV("TS_BUILD_CATALOG_OLD") ? build_mode_catalog(content) : shared_build_catalog(content)) {
             if (b.kind == BuildItem::Floor && b.category == 7) {
                 if (b.pattern == kFloorPool)
                     pool_price = b.price;
@@ -1122,7 +1217,7 @@ Vm::LotValues Vm::lot_values() const
         return t;
     };
     if (floor_price.empty())
-        for (const BuildItem &b : build_mode_catalog(content))
+        for (const BuildItem &b : TS_ENV("TS_BUILD_CATALOG_OLD") ? build_mode_catalog(content) : shared_build_catalog(content))
             if (!b.file.empty() && (b.kind == BuildItem::Floor || b.kind == BuildItem::Wallpaper))
                 file_price[lower(b.file)] = b.price;
             else if (b.kind == BuildItem::Floor)

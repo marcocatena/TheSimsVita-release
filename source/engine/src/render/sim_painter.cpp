@@ -255,9 +255,130 @@ bool draw_sim_turned(DrawList *out, DrawMesh *mesh_out, const Projector &p, Char
             uses.push_back({ u.mesh, u.texture, u.bones });
         problem += lookups->problem;
     } else {
+        auto part_key = [](const SimLook::Part &part) {
+            uint64_t key = 1469598103934665603ull;
+            auto mix = [&key](const std::string &str) {
+                for (char ch : str)
+                    key = (key ^ uint8_t(ch)) * 1099511628211ull;
+                key = (key ^ 0xffu) * 1099511628211ull;
+            };
+            mix(part.suit);
+            for (const auto &[tag, tex] : part.textures) {
+                mix(tag);
+                mix(tex);
+            }
+            return key;
+        };
+        // A look's part made: its suit, the suit's meshes and each one's texture, by name from the library
+        // (which reads the files it has not read yet, and is safe to ask from any thread on its own).
+        auto make_part = [&library](const SimLook::Part &part) {
+            PoseCache::Part made;
+            made.part = part;
+            if (const Suit *suit = library.suit(part.suit)) {
+                for (const SuitBinding &binding : suit->bindings) {
+                    const CharMesh *mesh = library.mesh(binding.mesh);
+                    if (!mesh) {
+                        if (library.first_not_found("mesh " + lower(binding.mesh)))   // (said once: see the texture's, below)
+                            std::printf("mesh not found: \"%s\", of the suit %s: it is not drawn\n", binding.mesh.c_str(), part.suit.c_str());
+                        made.problem += "no mesh " + binding.mesh + "; ";
+                        continue;
+                    }
+                    std::string tex_name = mesh->texture;
+                    const std::string mesh_name = lower(mesh->name);
+                    // The Sim's texture for the mesh's tag: "-BODY", and the naked bodies' "-MBODY"
+                    // (women), "-BODYB" (men) and "-BODYU" (children), so a one-word tag matches the
+                    // last word of the mesh's name that has it. (Matched by the end only, the naked
+                    // men and children kept their mesh's own texture, "x": grey, the 2026-10-27 report.)
+                    // Matched against the suit's name for the mesh (the file's: "...-PELVIS-BODY") as
+                    // well as the mesh's own, which isn't always the same: Deluxe's disco jumpsuit 2
+                    // calls itself "...-PELVIS-JUMPSUIT_2", kept its own texture (not in the
+                    // install) and was drawn without a body (the 2026-11-10 report).
+                    const auto matches = [](const std::string &name, const std::string &t) {
+                        const size_t last_dash = name.rfind('-');
+                        const std::string last_word = last_dash == std::string::npos ? name : name.substr(last_dash + 1);
+                        // A two-word tag ("head-head") matches the men's "-HEAD-HEADB" too (their head
+                        // meshes end in a B, as the naked bodies': Bob's head grey, 2026-10-30).
+                        return ends_with(name, t) ||
+                               (t.find('-') == std::string::npos && !t.empty() && last_word.find(t) != std::string::npos) ||
+                               (t.find('-') != std::string::npos && name.find("-" + t) != std::string::npos);
+                    };
+                    static const bool binding_off = TS_ENV("TS_TEX_BINDING_OFF") != nullptr;   // as before
+                    const std::string binding_name = lower(binding.mesh);
+                    for (const auto &[tag, tex] : part.textures) {
+                        const std::string t = lower(tag);
+                        if (tag == "*" || matches(mesh_name, t) || (!binding_off && matches(binding_name, t)))
+                            tex_name = tex;
+                    }
+                    const Image *tex = library.texture(tex_name);
+                    if (TS_ENV("TS_SUIT_LOG"))   // debug: each suit's meshes and the texture each takes
+                        std::printf("suit %s: mesh %s (its texture %s) -> %s%s\n", part.suit.c_str(), mesh->name.c_str(),
+                                    mesh->texture.c_str(), tex_name.c_str(), tex ? "" : " (missing)");
+                    if (!tex) {
+                        // A texture no file has. The mesh was left out and nothing said so: the cup bought at Old
+                        // Town's espresso bar names the texture "coffeecup", which is in no archive of the game, so
+                        // the Sim drank from an empty hand ("nothing appears in my hand": the owner, 2026-12-01). It
+                        // is said once a name, always. And with TS_TEXTURE_FLAT=1 a mesh whose OWN texture is the one
+                        // missing (a held thing, an effect: not a body or a head, whose texture is the look's) is
+                        // drawn plain white where it was left out. Off without it: what the original shows for
+                        // such a mesh has not been captured, and the game's effects name missing textures too.
+                        static const bool flat_on = TS_ENV("TS_TEXTURE_FLAT") != nullptr;
+                        if (flat_on && lower(tex_name) == lower(mesh->texture))
+                            tex = library.flat_texture();
+                        if (library.first_not_found("texture " + lower(tex_name)))
+                            std::printf("texture not found: \"%s\", for the mesh %s of the suit %s: %s\n", tex_name.c_str(), mesh->name.c_str(),
+                                        part.suit.c_str(), tex ? "drawn plain white" : "that mesh is not drawn");
+                    }
+                    if (!tex) {
+                        made.problem += "no texture " + tex_name + "; ";
+                        continue;
+                    }
+                    made.meshes.push_back({ mesh, tex });
+                }
+            } else {
+                made.problem += "no suit " + part.suit + "; ";
+            }
+            return made;
+        };
+        // The files are read BEFORE the library is taken, not under it. The block below holds the library
+        // for the whole of a pose's lookups, and it read the files there: a held thing's suit not in the
+        // file of its name was some 870 files (0.8 s on the console, 9 s with the card busy, 2026-12-01),
+        // and through all of it the drawing waited at the marker's mesh, the other poses at their own
+        // lookups and the game at its animations. Now: the parts this look has that the pose cache has not
+        // are noted with the library held for a moment, made with it free, and put in below; the block
+        // then finds everything in memory. If textures or animations were let go in between
+        // (let_go_count), what was made ahead is dropped and made below as before.
+        // TS_POSE_READS_HELD=1: nothing ahead, the files read with the library held, as before.
+        static const bool reads_held = TS_ENV("TS_POSE_READS_HELD") != nullptr;
+        std::vector<std::pair<size_t, PoseCache::Part>> ahead;   // (a part's place in look.parts, and it made)
+        unsigned ahead_let_go = 0;
+        if (!reads_held && (sk = library.skeleton(look.skeleton))) {   // (its file read here the first time it is asked)
+            std::vector<size_t> missing;
+            {
+                std::lock_guard<std::recursive_mutex> hold(library.lock());
+                const PoseCache &cache = library.pose_cache();
+                for (size_t i = 0; i < look.parts.size(); i++) {
+                    const SimLook::Part &part = look.parts[i];
+                    if (part.suit.empty())
+                        continue;
+                    bool in = false;
+                    for (auto [it, last] = cache.parts.equal_range(part_key(part)); it != last; ++it)
+                        if (it->second.part.suit == part.suit && it->second.part.textures == part.textures)
+                            in = true;
+                    if (!in)
+                        missing.push_back(i);
+                }
+                ahead_let_go = library.let_go_count();
+            }
+            for (size_t i : missing)
+                ahead.emplace_back(i, make_part(look.parts[i]));
+        }
+        uint64_t held_us = 0;
+        int made_held = 0;
         {
             std::lock_guard<std::recursive_mutex> hold(library.lock());
-            sk = library.skeleton(look.skeleton);
+            const FastClock::time_point held_from = FastClock::now();
+            if (reads_held)
+                sk = library.skeleton(look.skeleton);
             if (!sk) {
                 problem = "no skeleton " + look.skeleton;
                 return false;
@@ -352,69 +473,25 @@ bool draw_sim_turned(DrawList *out, DrawMesh *mesh_out, const Projector &p, Char
                     continue;   // (no hand: a gesture or an outfit with none)
                 // Its meshes and their textures (the Sim's choice for each mesh's tag, else the
                 // mesh's own), found by name once.
-                uint64_t key = 1469598103934665603ull;
-                auto mix = [&key](const std::string &str) {
-                    for (char ch : str)
-                        key = (key ^ uint8_t(ch)) * 1099511628211ull;
-                    key = (key ^ 0xffu) * 1099511628211ull;
-                };
-                mix(part.suit);
-                for (const auto &[tag, tex] : part.textures) {
-                    mix(tag);
-                    mix(tex);
-                }
+                const uint64_t key = part_key(part);
                 const PoseCache::Part *found = nullptr;
                 for (auto [it, last] = cache.parts.equal_range(key); it != last; ++it)
                     if (it->second.part.suit == part.suit && it->second.part.textures == part.textures)
                         found = &it->second;
                 if (!found) {
+                    // (Made before the library was taken, above, unless something was let go since or it
+                    // was not asked for there: then here, as before, reading with the library held.)
                     PoseCache::Part made;
-                    made.part = part;
-                    if (const Suit *suit = library.suit(part.suit)) {
-                        for (const SuitBinding &binding : suit->bindings) {
-                            const CharMesh *mesh = library.mesh(binding.mesh);
-                            if (!mesh) {
-                                made.problem += "no mesh " + binding.mesh + "; ";
-                                continue;
+                    bool have = false;
+                    if (library.let_go_count() == ahead_let_go)
+                        for (auto &[index, part_made] : ahead)
+                            if (index == size_t(&part - look.parts.data()) && !have) {
+                                made = std::move(part_made);
+                                have = true;
                             }
-                            std::string tex_name = mesh->texture;
-                            const std::string mesh_name = lower(mesh->name);
-                            // The Sim's texture for the mesh's tag: "-BODY", and the naked bodies' "-MBODY"
-                            // (women), "-BODYB" (men) and "-BODYU" (children), so a one-word tag matches the
-                            // last word of the mesh's name that has it. (Matched by the end only, the naked
-                            // men and children kept their mesh's own texture, "x": grey, the 2026-10-27 report.)
-                            // Matched against the suit's name for the mesh (the file's: "...-PELVIS-BODY") as
-                            // well as the mesh's own, which isn't always the same: Deluxe's disco jumpsuit 2
-                            // calls itself "...-PELVIS-JUMPSUIT_2", kept its own texture (not in the
-                            // install) and was drawn without a body (the 2026-11-10 report).
-                            const auto matches = [](const std::string &name, const std::string &t) {
-                                const size_t last_dash = name.rfind('-');
-                                const std::string last_word = last_dash == std::string::npos ? name : name.substr(last_dash + 1);
-                                // A two-word tag ("head-head") matches the men's "-HEAD-HEADB" too (their head
-                                // meshes end in a B, as the naked bodies': Bob's head grey, 2026-10-30).
-                                return ends_with(name, t) ||
-                                       (t.find('-') == std::string::npos && !t.empty() && last_word.find(t) != std::string::npos) ||
-                                       (t.find('-') != std::string::npos && name.find("-" + t) != std::string::npos);
-                            };
-                            static const bool binding_off = TS_ENV("TS_TEX_BINDING_OFF") != nullptr;   // as before
-                            const std::string binding_name = lower(binding.mesh);
-                            for (const auto &[tag, tex] : part.textures) {
-                                const std::string t = lower(tag);
-                                if (tag == "*" || matches(mesh_name, t) || (!binding_off && matches(binding_name, t)))
-                                    tex_name = tex;
-                            }
-                            const Image *tex = library.texture(tex_name);
-                            if (TS_ENV("TS_SUIT_LOG"))   // debug: each suit's meshes and the texture each takes
-                                std::printf("suit %s: mesh %s (its texture %s) -> %s%s\n", part.suit.c_str(), mesh->name.c_str(),
-                                            mesh->texture.c_str(), tex_name.c_str(), tex ? "" : " (missing)");
-                            if (!tex) {
-                                made.problem += "no texture " + tex_name + "; ";
-                                continue;
-                            }
-                            made.meshes.push_back({ mesh, tex });
-                        }
-                    } else {
-                        made.problem += "no suit " + part.suit + "; ";
+                    if (!have) {
+                        made = make_part(part);
+                        made_held++;
                     }
                     found = &cache.parts.emplace(key, std::move(made))->second;
                 }
@@ -431,7 +508,12 @@ bool draw_sim_turned(DrawList *out, DrawMesh *mesh_out, const Projector &p, Char
                     uses.push_back({ resolved.mesh, resolved.texture, &binding_bones });
                 }
             }
+            held_us = pose_us(held_from);
         }
+        // (Said when the library was held long: everyone else who asks it for anything waited that long.)
+        if (held_us > 20000)
+            std::printf("pose lookups: the library held %.0f ms (%s, %d parts made with it held)\n", held_us / 1000.0, look.skeleton.c_str(),
+                        made_held);
         if (lookups) {   // kept for the next pose
             lookups->look_key = look_key;
             lookups->let_go = let_go;

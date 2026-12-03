@@ -81,6 +81,16 @@ newlib (the C library): BSD-style licences, collected in
 GPL 3 with the GCC Runtime Library Exception. The VitaSDK's import stubs
 ([vita-headers](https://github.com/vitasdk/vita-headers)): MIT.
 
+## Artwork
+
+### The PS Vita drawing in the controls guide: CC BY 3.0
+
+Options > Controls > Controls guide shows a line drawing of the PS Vita adapted from
+["PSV Layout.svg"](https://commons.wikimedia.org/wiki/File:PSV_Layout.svg) by
+[Tokyoship](https://commons.wikimedia.org/wiki/User:Tokyoship), licensed under
+[Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/). Changes: rendered as
+white lines, scaled down, and the wordmarks and logo removed.
+
 ## The game
 
 The Sims, its data and art belong to Electronic Arts. The app's home screen art, start-up screen

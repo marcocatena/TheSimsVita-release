@@ -73,7 +73,7 @@ enum ObjectVar : int {
     VarWallAdjacencyFlags = 5, VarRouteId = 6, VarRoomImpact = 7, VarFlags = 8, VarRoutePreference = 9,
     VarRoutePenalty = 10, VarObjectId = 11, VarTargetId = 12, VarWallPlacementFlags = 13, VarSlotHierNumber = 14,
     VarRepairState = 15, VarLightSource = 16, VarWalkStyle = 17, VarSimAge = 18, VarTreeTableEntry = 20,
-    VarSpeed = 22, VarLockoutCount = 25, VarParentId = 26, VarWeight = 27, VarRoom = 29, VarPrepValue = 31,
+    VarSpeed = 22, VarRotationNotches = 23, VarLockoutCount = 25, VarParentId = 26, VarWeight = 27, VarRoom = 29, VarPrepValue = 31,
     VarHideInteraction = 50,   // set by a check tree (the global "hide menu"): pushed only, never on the menu
     VarCookValue = 32, VarSurfaceValue = 33, VarHidden = 34, VarDisposeValue = 36, VarWashDishValue = 37,
     VarEatingSurfaceValue = 38, VarDirtyLevel = 39, VarFlagField2 = 40, VarCurrentValue = 41,
@@ -96,6 +96,15 @@ class Entity;
 // What in a Sim's person data is one lot's own (the object they are taken up with, 59, and the sofa's seat mark):
 // taken off a neighbourhood record or a Sim made from one (vm.cpp).
 void clear_lot_marks(std::vector<int16_t> &person_data);
+// A Sim's gender and kind, age and skin tone (person data 65, 58 and 60) as their own bodystring says. `kept`: they
+// have just been given a record or a save's data, so only where that has none of it (vm.cpp).
+void body_person_data(Content &content, Entity &e, bool kept = false);
+// Set by a thread that runs a game's ticks, for itself (the viewer's game thread): what the game may be asked
+// from it while the ticks run, it may not be asked from another (Vm::selected, Vm::ticks_under_way).
+extern thread_local bool t_game_thread;
+// Whether the character `guid` is the Sim a lot's file names `name` (Vm::load_lot's resident_named): by the
+// catalogue's name, the file's label, or the label after its dash ("user00039 - Maggie").
+bool resident_has_name(Content &content, uint32_t guid, const std::string &name);
 
 // A BHAV, ready to run.
 struct Routine {
@@ -286,6 +295,8 @@ public:
     void enqueue(QueuedAction action);
     // Cancels an interaction: dropped if waiting, told to stop if running.
     void cancel(uint16_t uid);
+    // The interaction running (the one on top, where they're nested); null when none is.
+    const QueuedAction *running() const;
     // Starts the first queued interaction whose check tree passes (Idle For Input "allow push").
     bool attempt_push();
     // Inside an interaction: starts the first waiting one on top of it, as Idle For Input does when
@@ -502,6 +513,19 @@ public:
         int16_t target_id = 0;
         // Stairs taken for one instruction (a guard against going up and down for ever).
         int portals = 0;
+        // The walk under way is the one to a staircase's room, made before its portal routine is run
+        // (take_stairs): it ends as the walker comes into that room, and the instruction runs again.
+        // `stairs_approached`: made already for this instruction (as `portals`).
+        bool to_stairs = false, stairs_approached = false;
+        uint16_t stairs_room = 0;
+        // The staircases (and pool ladders) of one run of a walk instruction, by their parts: the one whose code was
+        // last run for it, those whose code has been run, and those out for the rest of it (primitives_world.cpp,
+        // stairs_run).
+        int16_t stairs_last = 0;
+        std::vector<int16_t> used_stairs, shut_stairs;
+        const Routine *stairs_routine = nullptr;
+        uint16_t stairs_ip = 0;
+        size_t stairs_depth = 0;
         // A turn on the spot under way (the walk table's standing turns, FreeSO VMRoutingFrame
         // BEGIN_TURN / END_TURN): 1 before walking off, 2 on arriving; to face `turn_to` after.
         int turning = 0, turn_to = -1;
@@ -544,6 +568,15 @@ public:
         // Asked to step aside because they'd open a way when there was none (walk_to), and when.
         int16_t opening_asked = 0;
         uint32_t opening_start = 0;
+        // Who this walk has asked to step aside and the order that asks it (its number in their queue): the exe's
+        // routing frame, +0x90 and +0xa4. With it the instruction the walk is of; and whether the walk aside has
+        // ended, the wait over (primitives_world.cpp: ask_to_move, withdraw_ask, walk_over).
+        int16_t move_asked = 0;
+        uint16_t move_order = 0;
+        const Routine *move_routine = nullptr;
+        uint16_t move_ip = 0;
+        size_t move_depth = 0;
+        bool move_done = false;
         // The seat's stand function was run for this walk instruction (once a walk).
         const Routine *stand_routine = nullptr;
         uint16_t stand_ip = 0;
@@ -656,6 +689,11 @@ public:
     // facing, + to the Sim's left as the renderer turns it.
     float head_yaw = 0;
     uint8_t anim_waits = 0;   // ticks waited for an animation's files (Vm::animation_waits)
+    // An animation asked for and not played (primitives_world.cpp, animate): the instruction that asked, the tick
+    // it first did, and how many of the events it expects were handed over.
+    const void *unplayed_op = nullptr;
+    uint32_t unplayed_from = 0;
+    uint8_t unplayed_events = 0;
     bool guest = false;       // brought to a community lot for atmosphere (the Sim density setting counts these)
     void tick_head(Vm &vm);
     // Plays the walk table's standing turn from this person's facing to `to` (0-7), if it's 45
@@ -711,6 +749,12 @@ struct CatalogNames {
     std::string other = "Other", all = "All", pets = "Pets", magic = "Magic";
 };
 CatalogNames catalog_names(Content &content, int category);
+// The home catalogue by room, the original's other sort (F2, or the Buy button, again in buy mode; the exe's
+// sort 0 at state+0xb8, FUN_00408d40): its rooms in the catalogue's order, each the OBJD RoomFlags bit it shows
+// (the exe's filter, sims.c 88849-88966), its sub-categories the eight functions. Names: UIText STR# 150 0-7.
+constexpr int kCatalogRooms = 8;
+constexpr uint16_t kCatalogRoomBits[kCatalogRooms] = { 0x08, 0x20, 0x02, 0x80, 0x01, 0x04, 0x10, 0x40 };
+std::string catalog_room_name(Content &content, int room);
 // The sub-category an item goes in: its FunctionSubsort bit 0-3, 5 pets, 6 magic, else -1 (other).
 int catalog_subsort(uint16_t subsort);
 
@@ -739,6 +783,10 @@ struct BuildItem {
     int category = 0;                   // an object: OBJD BuildModeType
 };
 std::vector<BuildItem> build_mode_catalog(const Content &content);
+// The same, made once and kept (its making reads Build.iff, UIText.iff and every .flr and .wll of the install: 483
+// reads, 33.7 MB). The prices of what a lot is built of (Vm::architecture_price, Vm::lot_values) each made it
+// again the first time they were asked, on the asking thread; the viewer makes it ahead at its start, here.
+const std::vector<BuildItem> &shared_build_catalog(const Content &content);
 // The pattern a wall tool's new walls get (the wall tool's 0; a fence's its own: 248-251).
 uint16_t wall_tool_pattern(uint16_t style);
 const std::vector<std::string> &game_floor_names(const Content &content);   // Build.iff's floors, by id - 1 (read once)
@@ -904,7 +952,15 @@ public:
     Entity *menu_owner(Entity *obj, const MenuOwners *owners = nullptr);
     MenuOwners menu_owners();
     // The Sim the player controls: the chosen one, else the first of the family here.
+    // It walks the list of objects when the chosen Sim is not a person on the lot, and sets the game's own
+    // choice: for the game's thread, or with that thread idle. Asked from another thread while the ticks are
+    // running (ticks_under_way) it answers nobody without touching the list, and says so in the log: such a
+    // caller is a fault to find (the test handheld's two crashes of 2026-11-30 were two of them, the pointer's
+    // choice and the window title's words), and the guard is what keeps the next one from being a crash.
+    // TS_SELECTED_GUARD_OLD=1: no guard, as before.
     Entity *selected();
+    std::atomic<bool> ticks_under_way{ false };   // set by whoever runs the ticks on a thread of their own, for as long as they run (that thread marks itself: t_game_thread)
+    std::atomic<unsigned> selected_off_thread{ 0 };   // how many times it was asked so
     void select_next();
     // A footstep's sound event where `walker` stands: footstep_soft (carpet), _medium (wood),
     // _hard (tile, stone), _terrain (outside); null for none (in the water). The game keeps
@@ -993,6 +1049,8 @@ public:
     // The ids free for new objects (the gaps below the highest handed out), after a lot or a save
     // is loaded; forget_removed adds a forgotten object's.
     void collect_free_ids();
+    // A door or staircase marked in use (FlagOccupied) with nobody in its code: freed. Returns how many.
+    int free_unused_portals(const char *when);
     // The game's global objects (OBJD Global 1) the lot lacks, made out of the world and returned
     // without their Init run (load_lot and load_state run it).
     // only_type >= 0: only those of that OBJD type (a save: the gift tokens, 12; the area controllers a
@@ -1075,11 +1133,18 @@ public:
     int rescue_stranded();
     // A family just moved in (from the neighbourhood, the lot fresh from its file): its Sims
     // made at the way in from the street, with their neighbourhood data, and started.
-    void move_in(int16_t family_id);
+    // `new_household`: a move-in the player made, not a household put back on its own lot: the day begins as
+    // the exe's first load after a move-in does (the clock at 7:00, every object's "reset lot": see vm.cpp).
+    void move_in(int16_t family_id, bool new_household = false);
+    // A tree run by name on every object that has one, as the exe's lot loader broadcasts "import lot" and
+    // "reset lot" (FUN_0054eb20 -> FUN_0052c290). Returns how many ran.
+    int run_tree_on_all(const char *name);
     int64_t iteration_limit() const;   // the instructions a run may take before it counts as stuck
     // The other way, for a lot taken up again after a trip: its Sims as the neighbourhood
     // now has them (what they learnt away), keeping what is about this lot.
-    void refresh_people();
+    // `home_again`: the lot was left on a trip and is taken up again: the inventories are the neighbourhood's
+    // too (what was bought, given or used away).
+    void refresh_people(bool home_again = false);
     // Generic call 17 asks to go to another lot: the host saves this one and opens that
     // (house number), with hood->travel saying who goes. -1: no request.
     int switch_to_house = -1;
@@ -1197,6 +1262,10 @@ public:
                                      bool in_play = false);
     // Puts the held object down there (paying for a new one).
     bool place_held(int tx, int ty, int level, int direction, std::string &why);
+    // How far `e` is to be turned for standing on the object in hand, were that put down facing `direction`
+    // (0, 2, 4 or 6: eighths of a turn; 0 for a thing not on it, one that does not turn with its surface, a
+    // new object, or no turn). What rests on a surface turns with it, as the exe (place_held).
+    int held_turn_of(const Entity &e, int direction) const;
     // Puts it back: a new one goes, a moved one returns where it was.
     void drop_held();
     // Whether the player may move or sell an object now; why not otherwise.
@@ -1653,6 +1722,11 @@ bool read_save_kinds(const uint8_t *data, size_t size, std::vector<uint32_t> &ou
 // else -1. What the exe's "import lot" sets to 0 on a lot from elsewhere (Ad hoc Share translates it).
 int ghost_attribute(Content &content, const ObjectInfo &info);
 bool load_hood(Neighborhood &hood, const uint8_t *data, size_t size, std::string &error);
+// A neighbour record for an installed kind of person that has none, as the exe makes one (vm.cpp):
+// for that kind (the record, or null when it has one, is no person's or the switch is set), and for
+// every such kind of the install (how many were added). No record already there is moved or renumbered.
+Neighbor *add_kind_record(Neighborhood &hood, const ObjectInfo &info);
+int add_kind_records(Content &content, Neighborhood &hood);
 
 // Superstar's fame (the exe's fame manager, FUN_00593740: fame.iff read once). Each table has an entry
 // a level (0..10, person data 81, half stars): the fame points (person data 80) a level needs (STR# 5),

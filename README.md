@@ -19,12 +19,16 @@ The download contains no game data: you copy the folders from your own install o
 | The neighbourhood | Live mode |
 | ![A pie menu](screenshots/03-pie-menu.jpg) | ![Buy mode](screenshots/04-buy-mode.jpg) |
 | A pie menu | Buy mode |
-| ![Build mode](screenshots/05-build-mode.jpg) | ![Downtown](screenshots/06-downtown-diner.jpg) |
-| Build mode | Downtown (Hot Date) |
-| ![Vacation Island](screenshots/07-vacation-island.jpg) | ![A message](screenshots/08-message.jpg) |
-| Vacation Island | The game's messages |
-| ![Gameplay modifiers](screenshots/09-gameplay-modifiers.jpg) | |
-| Optional gameplay modifiers | |
+| ![Build mode](screenshots/05-build-mode.jpg) | ![Pets](screenshots/06-pets.jpg) |
+| Build mode | Pets (Unleashed) |
+| ![Downtown](screenshots/07-downtown-diner.jpg) | ![Vacation Island](screenshots/08-vacation-island.jpg) |
+| Downtown (Hot Date) | Vacation Island |
+| ![Old Town](screenshots/09-old-town.jpg) | ![Studio Town](screenshots/10-studio-town.jpg) |
+| Old Town (Unleashed) | Studio Town (Superstar) |
+| ![Magic Town](screenshots/11-magic-town.jpg) | ![A message](screenshots/12-message.jpg) |
+| Magic Town (Makin' Magic) | The game's messages |
+| ![Gameplay modifiers](screenshots/13-gameplay-modifiers.jpg) |  |
+| Optional gameplay modifiers |  |
 
 All taken on a PS Vita, at its own 960 × 544.
 

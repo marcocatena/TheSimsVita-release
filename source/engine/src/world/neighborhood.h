@@ -42,6 +42,9 @@ struct Neighbor {
     std::map<int, std::vector<int16_t>> relationships;
     std::vector<Token> tokens;          // the Sim's token inventory, carried between lots (the engine's saves keep it)
     std::vector<std::string> body;      // the bodystring as changed in play (clothes bought at the racks); empty: the character's own
+    // Added here for an installed person kind the neighbourhood's file has no record of (vm.h
+    // add_kind_records): the engine's save keeps its id, kind and name, the file knowing nothing of it.
+    bool kind_added = false;
 };
 
 // A Sim the engine made (Create-A-Sim, a baby growing up): a copy of the game's template
@@ -223,6 +226,31 @@ struct Neighborhood {
     // known now (a Sim a lot's game made, a pet from the pen, is in its lot's save alone until that
     // lot is opened): new neighbours are numbered past it.
     int16_t saved_neighbor_top = 0;
+    // The neighbourhood's own folder, as load_neighborhood was given it ("UserData3"): the install's
+    // table has every neighbourhood's character files, and only this folder's are this one's.
+    std::string folder;
+
+    // The person data the neighbourhood's own file has for the Sims of its families of two or more (by
+    // neighbour id), as read, before any save of ours is laid over it: what each of them started as.
+    // For `mixed_up_with` below.
+    std::map<int16_t, std::vector<int16_t>> file_person_data;
+    // Whether `data`, the person data now held for the Sim `guid`, began as another member's of their family:
+    // that member's neighbour, else null. Told by the personality (person data 2, 3, 5, 6, 7), which play never
+    // changes: not the Sim's own as the file has it, and another member's exactly. (Until 2026-11-26 the Sims
+    // of Unleashed's four families whose lots hold them, the Kats, the Burbs, the Hicks and the Goths of lot
+    // 77, were matched to the lot's saved Sims in the wrong order in every language but US English: each had
+    // another's record, a person a pet's. Vm::load_lot's resident_named.)
+    const Neighbor *mixed_up_with(uint32_t guid, const int16_t *data, size_t count) const;
+    // ... and `data` put right: each value still as `wrong` (the other's record) had it becomes `right`'s (the
+    // Sim's own); the skills (9-18) keep what play added since. The lot's own marks, the neighbour's number and
+    // the family's are left.
+    static void put_right(int16_t *data, size_t count, const std::vector<int16_t> &wrong, const std::vector<int16_t> &right);
+    // A family's Sim who ran a shop clerk's "init NPC" on themselves (Entity::action's missing test, until
+    // 2026-11-26: "Entertain.../Joke" on a clerk): every trait at 1000, which no playable Sim has (five of them
+    // at 1000 is fifty points of the twenty-five), and person data 65 set to 1. `data` given back its traits
+    // (2 to 7) and its 65 from what the Sim started as: the neighbourhood file's record, or Create-A-Sim's.
+    // False: not such a Sim, or nothing to take them from.
+    bool undo_clerk_start(uint32_t guid, int16_t *data, size_t count) const;
 
     const Family *family_by_id(int id) const;
     Family *family_by_id(int id);

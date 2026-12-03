@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "files/content.h"
@@ -26,6 +27,7 @@
 namespace ts {
 
 struct PaintStats;
+struct RoomMap;
 
 enum class WallMode {
     Up,        // every wall full height
@@ -37,8 +39,20 @@ class WallPainter {
 public:
     // Walls are cut only on `top_level`, the highest storey drawn; the
     // storeys below keep theirs up, as in the game.
+    // `top_rooms`: the rooms of storey `top_level` if the caller has them (build_rooms(lot, top_level)), for
+    // the cutaway; else they're worked out here.
     WallPainter(const Lot &lot, Content &content, SpriteCache &sprites, const Projector &projector, WallMode mode,
-                int top_level, const std::vector<uint16_t> *cut_rooms = nullptr);
+                int top_level, const std::vector<uint16_t> *cut_rooms = nullptr, const RoomMap *top_rooms = nullptr);
+    // A painter for the same lot (unchanged since `before` was made, at the same address), camera and projector
+    // as `before`, with another cutaway, wall mode or top storey: what those don't change is shared with it
+    // (the walls as the lot has them with the doors' and windows' holes, each uncut storey's cuts and caps,
+    // the faces the other angles want), and only the cut storey worked out again. Read-only once made, the
+    // shared part is read by both painters, from any thread.
+    WallPainter(const WallPainter &before, WallMode mode, int top_level, const std::vector<uint16_t> *cut_rooms,
+                const RoomMap *top_rooms);
+    // Whether a painter can be made from this one for `lot` seen through `projector` (the same lot and the
+    // same projection, offsets and all; the caller vouches the lot is unchanged).
+    bool shares_with(const Lot &lot, const Content &content, const SpriteCache &sprites, const Projector &projector) const;
 
     // Draws the walls on the back edges of tile (x, y) as seen from this
     // camera, the wall ends they need, and the junction caps whose
@@ -96,13 +110,25 @@ private:
         int side;
         bool down;
     };
-    std::vector<Want> wants_;   // faces the other angles need, the next angle's first
+    // A storey's cuts and junction caps (make_cuts_and_junctions).
+    struct LevelCuts {
+        std::vector<Cuts> cuts;
+        std::vector<std::vector<Junction>> junctions;   // by the tile that draws them
+    };
+    // What doesn't depend on the cutaway: shared by the painters made from one another (the second constructor).
+    struct Shared {
+        std::vector<View> views[kLotLevels];
+        std::shared_ptr<const LevelCuts> uncut[kLotLevels];   // each storey's, drawn uncut (null: not made)
+        std::vector<Want> wants;   // faces the other angles need, the next angle's first
+    };
+    std::shared_ptr<const Shared> shared_;
     size_t warmed_ = 0;
-    void list_wants();
-    const View &base(int x, int y, int level) const { return views_[level][x + y * kLotArraySize]; }
+    void list_wants(std::vector<Want> &wants);
+    const View &base(int x, int y, int level) const { return shared_->views[level][x + y * kLotArraySize]; }
     static bool in_lot(int x, int y) { return x >= 0 && y >= 0 && x < kLotArraySize && y < kLotArraySize; }
-    void make_cutaway(int level, const std::vector<uint16_t> *cut_rooms);
-    void make_cuts_and_junctions(int level);
+    void make_cutaway(int level, const std::vector<uint16_t> *cut_rooms, const RoomMap *rooms);
+    std::shared_ptr<LevelCuts> make_cuts_and_junctions(int level) const;
+    bool level_cut(int level) const;   // whether any tile of `level` is cut (else it is drawn as uncut)
     Cuts rotated_cuts(int x, int y, int level) const;
     void offset(int dx, int dy, int &rx, int &ry) const;   // FreeSims RotateOffset
 
@@ -120,10 +146,8 @@ private:
     int rotation_;
     WallMode mode_;
     int top_level_;
-    std::vector<View> views_[kLotLevels];
     std::vector<bool> cutaway_;                 // top level only
-    std::vector<Cuts> cuts_[kLotLevels];
-    std::vector<std::vector<Junction>> junctions_[kLotLevels];   // by the tile that draws them
+    std::shared_ptr<const LevelCuts> levels_[kLotLevels];   // each storey's as drawn (an uncut one shared)
 };
 
 } // namespace ts

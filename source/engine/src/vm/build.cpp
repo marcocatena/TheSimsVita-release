@@ -89,6 +89,19 @@ uint16_t wall_tool_pattern(uint16_t style)
     return 0;
 }
 
+const std::vector<BuildItem> &shared_build_catalog(const Content &content)
+{
+    static std::mutex lock;
+    static std::vector<BuildItem> items;
+    static const Content *of = nullptr;
+    std::lock_guard<std::mutex> hold(lock);
+    if (of != &content) {
+        items = build_mode_catalog(content);
+        of = &content;
+    }
+    return items;
+}
+
 std::vector<BuildItem> build_mode_catalog(const Content &content)
 {
     std::vector<BuildItem> out;
@@ -1157,6 +1170,31 @@ int Vm::build_floor(int x0, int y0, int x1, int y1, int level, const BuildItem *
         }
         cost = -int(0.5 + back);
     }
+    // Not enough for them all: as far as the money goes, the tiles nearest where the drag began first (the exe
+    // lays them tile by tile as it goes: sims.c 303847-303851). TS_BUILD_MONEY_OLD=1: refused whole, as before.
+    if (item && item->price > 0 && cost > budget() && !TS_ENV("TS_BUILD_MONEY_OLD")) {
+        const size_t can = size_t(std::max(0, budget()) / item->price);
+        if (can > 0 && can < tiles.size() + split.size()) {
+            struct Tile {
+                int x, y;
+                bool split;
+            };
+            std::vector<Tile> all;
+            for (auto [x, y] : tiles)
+                all.push_back({ x, y, false });
+            for (auto [x, y] : split)
+                all.push_back({ x, y, true });
+            std::stable_sort(all.begin(), all.end(), [&](const Tile &a, const Tile &b) {
+                return std::abs(a.x - x0) + std::abs(a.y - y0) < std::abs(b.x - x0) + std::abs(b.y - y0);
+            });
+            all.resize(can);
+            tiles.clear();
+            split.clear();
+            for (const Tile &t : all)
+                (t.split ? split : tiles).emplace_back(t.x, t.y);
+            cost = item->price * int(tiles.size() + split.size());
+        }
+    }
     if (cost > budget()) {
         why = "Not enough money";
         return -1;
@@ -1288,6 +1326,33 @@ int Vm::build_walls(int x0, int y0, int x1, int y1, int level, const BuildItem &
                 why = "Something is in the way";
                 return -1;
             }
+            // An object on either tile that will have no wall on that side (its wall placement flags 0x100-0x800,
+            // turned as it faces: the exe's FUN_00636xxx, sims.c 443219-443284, error 0xb "Can't intersect other
+            // objects"; the build rules' audit, gap 16). Ours tested only an object across the edge.
+            // TS_WALL_SIDE_OLD=1: as before.
+            if (!TS_ENV("TS_WALL_SIDE_OLD")) {
+                const int nx = vertical ? x - 1 : x, ny = vertical ? y : y - 1;
+                bool refused = false;
+                for (auto &up : entities) {
+                    const Entity &o = *up;
+                    if (refused || o.dead || o.person || !o.in_world() || o.container || o.level != level)
+                        continue;
+                    const bool here = o.tile_x() == x && o.tile_y() == y, there = o.tile_x() == nx && o.tile_y() == ny;
+                    if (!here && !there)
+                        continue;
+                    const int no_wall = (o.value(VarWallPlacementFlags) >> 8) & 15;
+                    if (!no_wall)
+                        continue;
+                    // The edge's side in the tile's terms (as the hung objects' test above), then in the object's.
+                    const int side = vertical ? (here ? WallTopLeft : WallBottomRight) : (here ? WallTopRight : WallBottomLeft);
+                    if (no_wall & rotate_sides(side, ((o.direction / 2) + 1) % 4))
+                        refused = true;
+                }
+                if (refused) {
+                    why = "Something is in the way";
+                    return -1;
+                }
+            }
             {
                 const int nx = vertical ? x - 1 : x, ny = vertical ? y : y - 1;
                 // No wall between two pool tiles (the exe's 0x1d "Can't place over water", sims.c 443288).
@@ -1345,6 +1410,17 @@ int Vm::build_walls(int x0, int y0, int x1, int y1, int level, const BuildItem &
             const WallTile &w = wall_at(lot, x, y, l);
             cost -= int(architecture_price(2, vertical ? w.top_left_style : w.top_right_style) * 0.8);
         }
+    // Not enough for the whole run: as far as the money goes, from where the drag began (the exe tests each
+    // segment as it goes: sims.c 443489-443497). TS_BUILD_MONEY_OLD=1: the run refused whole, as before.
+    if (!erase && cost > budget() && tool.price > 0 && !TS_ENV("TS_BUILD_MONEY_OLD")) {
+        if (vertical ? y0 > y1 : x0 > x1)
+            std::reverse(edges.begin(), edges.end());
+        const size_t can = size_t(std::max(0, budget()) / tool.price);
+        if (can > 0 && can < edges.size()) {
+            edges.resize(can);
+            cost = tool.price * int(edges.size());
+        }
+    }
     if (cost > budget()) {
         why = "Not enough money";
         return -1;

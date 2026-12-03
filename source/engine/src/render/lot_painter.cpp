@@ -367,15 +367,25 @@ std::vector<PlacedOn> place_objects(const Lot &lot, const std::vector<LotObject>
 
 // A sprite's z-buffer averaged over its opaque pixels (255 is the back of the
 // tile), worked out once per image: what orders an object's layers below.
+// Worked out once and kept with the picture itself (Image::mean_z). It used to be kept in a table
+// by the Image's address, which outlives the Image: a sprite cache made for one catalogue picture
+// is let go, the next picture's sprites take its addresses, and the table then answered with the
+// depth of a sprite that no longer exists. The layers merged in a different order and the picture
+// came out differently each time (70 to 100 of the 904 catalogue pictures, 2026-11-29: the
+// fridge's door at another angle, the aviary's cages over each other).
+// TS_MEAN_Z_TABLE_OLD=1: the table by address, as before.
 float mean_sprite_z(const Image &img)
 {
+    static const bool table_old = TS_ENV("TS_MEAN_Z_TABLE_OLD") != nullptr;
     static std::mutex lock;   // (objects are drawn afresh on three threads)
     static std::map<const Image *, float> known;
-    {
+    if (table_old) {
         std::lock_guard<std::mutex> hold(lock);
         auto it = known.find(&img);
         if (it != known.end())
             return it->second;
+    } else if (img.mean_z >= 0.0f) {
+        return img.mean_z;
     }
     double sum = 0;
     size_t n = 0;
@@ -385,8 +395,14 @@ float mean_sprite_z(const Image &img)
                 sum += img.depth[i];
                 n++;
             }
-    std::lock_guard<std::mutex> hold(lock);
-    return known[&img] = n ? float(sum / double(n)) : 204.0f;   // none: the tile's middle, as draw_sprite takes it
+    const float mean = n ? float(sum / double(n)) : 204.0f;   // none: the tile's middle, as draw_sprite takes it
+    if (table_old) {
+        std::lock_guard<std::mutex> hold(lock);
+        return known[&img] = mean;
+    }
+    // (Two threads may work it out at once: the same answer, a float written whole.)
+    img.mean_z = mean;
+    return mean;
 }
 
 // An object's DGRP, read once (each object drawn afresh parsed it again: ~1 ms an object on the
@@ -476,6 +492,12 @@ void draw_object(DrawList &out, const Projector &p, Content &content, SpriteCach
         layers.emplace_back(c.dc + (255 - mean_sprite_z(img)) * kSpriteDepthScale, c);
     }
     std::stable_sort(layers.begin(), layers.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    if (TS_ENV("TS_LAYER_DUMP")) {   // debug: the layers of each object drawn, in the order they are merged
+        std::printf("layers of %s (graphic %d, dgrp %u, dynamic %llx): %lu\n", info->label.c_str(), int(o.graphic()),
+                    unsigned(dgrp_id), (unsigned long long)o.dynamic_sprites, (unsigned long)layers.size());
+        for (const auto &[mean, c] : layers)
+            std::printf("   key %.3f at %d,%d  %dx%d  dc %.3f\n", mean, c.x, c.y, c.image->width, c.image->height, c.dc);
+    }
     if (layers.size() < 2) {
         for (auto &layer : layers)
             out.cmds.push_back(layer.second);
@@ -812,6 +834,19 @@ double ms_between(ts::FastClock::time_point a, ts::FastClock::time_point b)
 // sand at -128, and the bare patches of a lawn, are the plain speckle at the near zoom too.
 constexpr float kBladesBelow = -73.0f;
 
+// A lot's picture leaves out the tiles that are not the lot's own (the road's and the pavement's: tile flag
+// 0x20) inside its box too, as the original's (Magic Town's lot 94, whose ground has a corner cut out: the
+// PC game's own picture of it is clear there, private/og_shots/2026-11-28d/L94.mtl; ours drew the whole box,
+// its ground over the map's own picture). TS_THUMB_BOX_OLD=1: the whole box.
+bool own_tile(const Lot &lot, int x, int y)
+{
+    static const bool box_old = std::getenv("TS_THUMB_BOX_OLD") != nullptr;
+    const std::vector<uint8_t> &flags = lot.tile_flags[0];
+    if (box_old || flags.empty() || x < 0 || y < 0 || x >= kLotArraySize || y >= kLotArraySize)
+        return true;
+    return !(flags[size_t(x) + size_t(y) * kLotArraySize] & 0x20);
+}
+
 // The grass under the whole lot in one view: a speckle fixed to the screen, tinted by how worn
 // each corner's tiles are, blended across the tile, as triangles into `out` (two a tile).
 void make_grass_cmds(const Lot &lot, const Projector &p, Zoom zoom, DrawList &out, const int *box = nullptr)
@@ -830,12 +865,34 @@ void make_grass_cmds(const Lot &lot, const Projector &p, Zoom zoom, DrawList &ou
         for (int x = 1; x < lot.size - 1; x++) {   // 62 tiles across on screen, not 64; a strip of grass past the road's end)
             if (box && (x < box[0] || y < box[1] || x > box[2] || y > box[3]))
                 continue;
+            if (box && !own_tile(lot, x, y))   // (a lot's picture: not the road's tiles inside its box)
+                continue;
             // Corners: top-left, top-right, bottom-right, bottom-left in lot space.
             static const int kCorner[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
             const bool near = zoom == Zoom::Near;
-            const bool plain = near && (!style.blades || grass_at(x, y) <= kBladesBelow);
+            // (How dark a tile's blades are goes by the ground around it, as its colours do: the mean of its four
+            // corners' values, each the mean of the four tiles there. By its own value alone a lush tile beside a
+            // worn one kept a straight edge of dark blades against faint ones.)
+            auto around = [&](int tx, int ty) {
+                static const int kW[3] = { 1, 2, 1 };
+                float sum = 0;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                        sum += float(kW[dx + 1] * kW[dy + 1]) * grass_at(tx + dx, ty + dy);
+                return sum / 16.0f;
+            };
+            // The near zoom's blades on every tile of a ground that has them, fewer and fainter where it is
+            // worn, as the original's (grass.h: grass_blades_texture). TS_GRASS_BLEND_OLD=1: all or none.
+            static const bool blend_old = std::getenv("TS_GRASS_BLEND_OLD") != nullptr;
+            const bool plain = near && (!style.blades || ((blend_old || !style.worn_blades) && grass_at(x, y) <= kBladesBelow));
             const bool lawn = style.green && grass_at(x, y) >= 0;   // (as grass_tint's lawn half)
-            const Image &img = !near ? (lawn ? speckle : fine) : plain ? near_plain : blades;
+            // (The other zooms' speckle off a lawn: as grainy as the ground's two colours are apart, grass.h.
+            // TS_GROUND_GRAIN_OLD=1: the one mild speckle.)
+            static const bool grain_old = std::getenv("TS_GROUND_GRAIN_OLD") != nullptr;
+            const int grain = near || lawn || grain_old ? -1 : ground_grain_level(around(x, y), style);
+            const Image &img = !near ? (lawn ? speckle : grain < 0 ? fine : ground_grain_texture(grain))
+                               : plain ? near_plain
+                               : blend_old ? blades : grass_blades_texture(grass_density_level(grass_at(x, y)), grass_strength_level(around(x, y), style));
             float sx[4], sy[4];
             uint32_t tint[4];
             for (int i = 0; i < 4; i++) {
@@ -940,6 +997,62 @@ int warm_grass(const Lot &lot, Zoom zoom)
     return made;
 }
 
+void scene_object_refs(const std::vector<LotObject> &objects, std::vector<SceneObjectRef> &out)
+{
+    // (As WallPainter's constructor reads them: object data 40's door and window bits, 13 the walls needed,
+    // 1 the facing; and build_lot_scene's roofs: what stands on the upper storey, for its staircases.)
+    constexpr int kFlags2 = 40, kPlacement = 13;
+    constexpr uint16_t kHoleBits = (1 << 14) | (1 << 15);
+    out.clear();
+    for (const LotObject &o : objects) {
+        const uint16_t holes = uint16_t(o.data[kFlags2]) & kHoleBits;
+        const bool hole = holes && o.x >= 0 && o.y >= 0;
+        if (!hole && o.level != 1)
+            continue;
+        SceneObjectRef r;
+        r.guid = o.guid;
+        r.x = int16_t(o.x);
+        r.y = int16_t(o.y);
+        r.level = int16_t(o.level);
+        if (hole) {
+            r.flags2 = int16_t(holes);
+            r.placement = o.data[kPlacement];
+            r.direction = o.data[ObjDirection];
+        }
+        out.push_back(r);
+    }
+}
+
+bool scene_lot_same(const Lot &a, const Lot &b)
+{
+    if (a.size != b.size || a.terrain != b.terrain || a.house() != b.house() || a.hous.camera_dir != b.hous.camera_dir ||
+        a.hous.roof_pitch != b.hous.roof_pitch || a.hous.roof_name != b.hous.roof_name || a.grass != b.grass ||
+        a.altitude != b.altitude)
+        return false;
+    auto same_styles = [](const std::vector<StyleEntry> &x, const std::vector<StyleEntry> &y) {
+        if (x.size() != y.size())
+            return false;
+        for (size_t i = 0; i < x.size(); i++)
+            if (x[i].id != y[i].id || x[i].name != y[i].name)
+                return false;
+        return true;
+    };
+    if (!same_styles(a.floor_styles, b.floor_styles) || !same_styles(a.wall_styles, b.wall_styles))
+        return false;
+    for (int level = 0; level < kLotLevels; level++) {
+        if (a.floors[level] != b.floors[level] || a.walls[level].size() != b.walls[level].size())
+            return false;
+        const WallTile *wa = a.walls[level].data(), *wb = b.walls[level].data();
+        for (size_t i = 0, n = a.walls[level].size(); i < n; i++)
+            if (wa[i].segments != wb[i].segments || wa[i].top_left_style != wb[i].top_left_style ||
+                wa[i].top_right_style != wb[i].top_right_style || wa[i].top_left_pattern != wb[i].top_left_pattern ||
+                wa[i].top_right_pattern != wb[i].top_right_pattern || wa[i].bottom_left_pattern != wb[i].bottom_left_pattern ||
+                wa[i].bottom_right_pattern != wb[i].bottom_right_pattern)
+                return false;
+    }
+    return true;
+}
+
 LotScene build_lot_scene(const Lot &lot, Content &content, SpriteCache &sprites, const PaintOptions &options,
                          PaintStats &stats, LotScene *room)
 {
@@ -1027,19 +1140,89 @@ LotScene build_lot_scene(const Lot &lot, Content &content, SpriteCache &sprites,
     p.off_x = -min_x;
     p.off_y = -min_y;
     LotScene scene;
-    if (room) {
-        scene.list.cmds.swap(room->list.cmds);
-        scene.list.cmds.clear();
-        scene.bounds.swap(room->bounds);
-        scene.bounds.clear();
-    }
     scene.width = int(max_x - min_x) + p.m.cadge_w;
     scene.height = int(max_y - min_y) + p.m.baseline + int(p.m.half_h) * 2;
+    const int *box = options.tile_box[0] >= 0 ? options.tile_box : nullptr;   // (a lot's picture: its own ground only)
+    // The start of the scene before kept in place: a cutaway move (the cursor into another room) or another storey
+    // drew the whole lot again, where the cutaway changes only the top storey's walls. The grass's 7,700 draws copied
+    // (5-7 ms on the Vita), every floor (5-11 ms), the storey below's walls and every draw's bounds again (5-7 ms) were
+    // a third of the 50-100 ms rebuild (the 2026-11-27 study of the rebuild's parts). The list is the scene before's
+    // own (its room, below): it is cut back to where the storeys both scenes have uncut end, up to and with the
+    // floors of the lower of their top storeys, with those draws' bounds; what follows is drawn as before. Only with
+    // the lot the same (the caller's lot_stamp), the same camera and offsets, and the same pictures (the sprite cache's
+    // generation: floors, walls and caps stay through its trims); not for a scene with its objects in (objects_later
+    // off: a Sim's slot or an object is no part of it) or a lot's picture (tile_box). TS_SCENE_KEEP_OLD=1: as before.
+    static const bool keep_old = TS_ENV("TS_SCENE_KEEP_OLD") != nullptr;
+    int keep_to = -1;   // the storey whose floors the kept start ends with (-1: nothing kept)
+    if (!keep_old && room && room->made.valid && options.lot_stamp != 0 && !box && options.objects_later) {
+        const LotScene::Made &m = room->made;
+        if (m.lot_stamp == options.lot_stamp && m.lot == &lot && m.content == &content && m.sprites == &sprites &&
+            m.sprites_generation == sprites.generation() && m.zoom == zoom && m.rotation == rotation && m.objects_later &&
+            m.width == scene.width && m.height == scene.height && m.off_x == p.off_x && m.off_y == p.off_y) {
+            const int k = std::min(m.top_level, top_level);
+            if (k >= 0 && room->floors_end[k] > 0 && room->floors_end[k] <= room->list.cmds.size() &&
+                room->bounds.size() == room->list.cmds.size())
+                keep_to = k;
+        }
+    }
+    const size_t kept = keep_to >= 0 ? room->floors_end[keep_to] : 0;
+    if (room) {
+        scene.list.cmds.swap(room->list.cmds);
+        scene.list.cmds.resize(kept);   // (0: cleared, as before)
+        scene.bounds.swap(room->bounds);
+        scene.bounds.resize(kept);
+    }
+    scene.kept_prefix = kept;
+    prof.kept = kept;
     DrawList &out = scene.list;
+    // The rooms come from the walls and floors alone: kept from the last scene while those stay
+    // (a cutaway move rebuilds the scene: 15 ms of it on the Vita was working the rooms out again).
+    // (Worked out before the wall painter now, which takes the top storey's for its cutaway.)
+    {
+        static uint64_t rooms_key = 0;
+        static RoomMap rooms_kept[kLotLevels];
+        // The key itself walks both storeys' walls and floors (~1 ms of the Vita's rebuild): not again while the
+        // caller's lot_stamp says the lot is the one the rooms were last made for. TS_ROOMS_KEY_OLD=1: each time.
+        static uint64_t rooms_stamp = 0;
+        static const Lot *rooms_lot = nullptr;
+        static const bool rooms_key_old = TS_ENV("TS_ROOMS_KEY_OLD") != nullptr;
+        if (rooms_key_old || options.lot_stamp == 0 || options.lot_stamp != rooms_stamp || &lot != rooms_lot) {
+            uint64_t key = 1469598103934665603ull;
+            auto mix = [&key](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
+            mix(uint64_t(lot.size));
+            for (int level = 0; level < kLotLevels; level++) {
+                mix(lot.walls[level].size());
+                for (const WallTile &w : lot.walls[level])
+                    mix(uint64_t(w.segments) | uint64_t(w.top_left_style) << 8 | uint64_t(w.top_right_style) << 24 |
+                        uint64_t(w.top_left_pattern) << 40);
+                mix(lot.floors[level].size());
+                for (uint16_t f : lot.floors[level])
+                    mix(f);
+            }
+            if (key != rooms_key) {
+                rooms_key = key;
+                for (int level = 0; level < kLotLevels; level++)
+                    rooms_kept[level] = build_rooms(lot, level);
+            }
+            rooms_stamp = options.lot_stamp;
+            rooms_lot = &lot;
+        }
+        for (int level = 0; level < kLotLevels; level++)
+            scene.rooms[level] = rooms_kept[level];
+    }
     {
         const auto t_painter = ts::FastClock::now();
-        scene.walls = std::make_shared<WallPainter>(lot, content, sprites, p, options.walls, top_level,
-                                                    options.cut_follows ? &options.cut_rooms : nullptr);
+        // The painter before's walls, holes and uncut storeys shared (WallPainter's second constructor), with the
+        // same lot at the same address (lot_stamp) and the same projection. TS_WALLS_KEEP_OLD=1: made whole, as before.
+        static const bool walls_old = TS_ENV("TS_WALLS_KEEP_OLD") != nullptr;
+        const std::vector<uint16_t> *cut = options.cut_follows ? &options.cut_rooms : nullptr;
+        const RoomMap *top_rooms = walls_old ? nullptr : &scene.rooms[top_level];   // (build_rooms(lot, top_level): the key above)
+        if (!walls_old && room && room->walls && room->made.valid && options.lot_stamp != 0 &&
+            room->made.lot_stamp == options.lot_stamp && room->walls->shares_with(lot, content, sprites, p)) {
+            scene.walls = std::make_shared<WallPainter>(*room->walls, options.walls, top_level, cut, top_rooms);
+            prof.painter_kept = true;
+        } else
+            scene.walls = std::make_shared<WallPainter>(lot, content, sprites, p, options.walls, top_level, cut, top_rooms);
         prof.painter_ms = ms_between(t_painter, ts::FastClock::now());
     }
     // The code scanner of the scene this one replaces, kept: what it found is each object type's own
@@ -1056,31 +1239,6 @@ LotScene build_lot_scene(const Lot &lot, Content &content, SpriteCache &sprites,
     scene.top_level = top_level;
     WallPainter &walls = *scene.walls;
     ObjectCode &code = *scene.code;
-    // The rooms come from the walls and floors alone: kept from the last scene while those stay
-    // (a cutaway move rebuilds the scene: 15 ms of it on the Vita was working the rooms out again).
-    {
-        static uint64_t rooms_key = 0;
-        static RoomMap rooms_kept[kLotLevels];
-        uint64_t key = 1469598103934665603ull;
-        auto mix = [&key](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
-        mix(uint64_t(lot.size));
-        for (int level = 0; level < kLotLevels; level++) {
-            mix(lot.walls[level].size());
-            for (const WallTile &w : lot.walls[level])
-                mix(uint64_t(w.segments) | uint64_t(w.top_left_style) << 8 | uint64_t(w.top_right_style) << 24 |
-                    uint64_t(w.top_left_pattern) << 40);
-            mix(lot.floors[level].size());
-            for (uint16_t f : lot.floors[level])
-                mix(f);
-        }
-        if (key != rooms_key) {
-            rooms_key = key;
-            for (int level = 0; level < kLotLevels; level++)
-                rooms_kept[level] = build_rooms(lot, level);
-        }
-        for (int level = 0; level < kLotLevels; level++)
-            scene.rooms[level] = rooms_kept[level];
-    }
     lap(prof.rooms_ms);
     // The room a tile's draws take their light from (off the lot: the outdoors).
     auto room_tag = [&](int level, int x, int y) {   // floors: a split tile's indoor half
@@ -1112,11 +1270,16 @@ LotScene build_lot_scene(const Lot &lot, Content &content, SpriteCache &sprites,
     // warm_grass() makes the other rotations' lists as a lot opens, so a first turn finds them.
     // The key leaves the scene's offsets out: a kept list is shifted to the scene it joins.
     (void)grass_at;
-    const int *box = options.tile_box[0] >= 0 ? options.tile_box : nullptr;   // (a lot's picture: its own ground only)
-    auto in_box = [box](int x, int y) { return !box || (x >= box[0] && y >= box[1] && x <= box[2] && y <= box[3]); };
-    GrassKept *kept_hit = box ? nullptr : grass_kept_find(lot, zoom, rotation);
+    auto in_box = [box, &lot](int x, int y) {
+        return !box || (x >= box[0] && y >= box[1] && x <= box[2] && y <= box[3] && own_tile(lot, x, y));
+    };
+    // (The stats as the kept start begins: what it added is noted at each storey's floors' end, prefix_stats.)
+    const PaintStats stats_at_start = stats;
+    GrassKept *kept_hit = box || kept ? nullptr : grass_kept_find(lot, zoom, rotation);
     const bool grass_same = kept_hit != nullptr;
-    if (grass_same) {
+    if (kept) {
+        // (the grass is the start of the kept list)
+    } else if (grass_same) {
         const float dx = p.off_x - kept_hit->off_x, dy = p.off_y - kept_hit->off_y;
         for (const DrawCmd &c : kept_hit->cmds) {
             out.cmds.push_back(c);
@@ -1243,65 +1406,109 @@ LotScene build_lot_scene(const Lot &lot, Content &content, SpriteCache &sprites,
     };
 
     lap(prof.order_ms);
+    // What the PaintStats gained since stats_at_start (the kept start's share).
+    auto stats_since = [&]() {
+        PaintStats d;
+        d.floors = stats.floors - stats_at_start.floors;
+        d.floors_missing = stats.floors_missing - stats_at_start.floors_missing;
+        d.walls = stats.walls - stats_at_start.walls;
+        d.walls_missing = stats.walls_missing - stats_at_start.walls_missing;
+        d.objects_drawn = stats.objects_drawn - stats_at_start.objects_drawn;
+        d.objects_offlot = stats.objects_offlot - stats_at_start.objects_offlot;
+        d.objects_no_art = stats.objects_no_art - stats_at_start.objects_no_art;
+        d.objects_cut = stats.objects_cut - stats_at_start.objects_cut;
+        d.people = stats.people - stats_at_start.people;
+        d.roofs = stats.roofs - stats_at_start.roofs;
+        d.people_drawn = stats.people_drawn - stats_at_start.people_drawn;
+        d.notes.assign(stats.notes.begin() + std::ptrdiff_t(std::min(stats.notes.size(), stats_at_start.notes.size())), stats.notes.end());
+        return d;
+    };
+    auto add_stats = [&](const PaintStats &d) {
+        stats.floors += d.floors;
+        stats.floors_missing += d.floors_missing;
+        stats.walls += d.walls;
+        stats.walls_missing += d.walls_missing;
+        stats.objects_drawn += d.objects_drawn;
+        stats.objects_offlot += d.objects_offlot;
+        stats.objects_no_art += d.objects_no_art;
+        stats.objects_cut += d.objects_cut;
+        stats.people += d.people;
+        stats.roofs += d.roofs;
+        stats.people_drawn += d.people_drawn;
+        stats.notes.insert(stats.notes.end(), d.notes.begin(), d.notes.end());
+    };
     for (int level = 0; level <= top_level; level++) {
-        for (const auto &t : order) {
-            if (!in_box(t.first, t.second))
-                continue;
-            const size_t first = out.cmds.size();
-            draw_floor(out, p, content, sprites, lot, walls, t.first, t.second, level, rotation, stats);
-            tag_from(first, room_tag(level, t.first, t.second));
+        if (level < keep_to) {   // the whole storey kept: its floors, walls and where its tiles end
+            scene.floors_end[level] = room->floors_end[level];
+            scene.tile_end[level] = room->tile_end[level];
+            scene.prefix_stats[level] = room->prefix_stats[level];
+            continue;
         }
-        if (level == 0 && zoom == Zoom::Near && ground.blades) {
-            // The grass's ragged edge over a floor behind it (the original's, at the near zoom
-            // only: its blades poke up over the floor's front edges; none on snow).
-            const Image &fringe = grass_fringe_texture();
-            auto paved = [&](int x, int y) {
-                if (x < 0 || y < 0 || x >= lot.size || y >= lot.size)
-                    return true;   // (off the lot: no grass to show)
-                const uint16_t f = lot.floor(x, y, 0);
-                return f != 0;
-            };
-            auto at = [&](float lx, float ly, float &sx, float &sy) {
-                p.box(lx, ly, lot.ground(lx, ly), sx, sy);
-                sx += p.m.cadge_w / 2.0f;
-                sy += float(p.m.baseline);
-            };
-            static const int kSide[4][2] = { { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 } };
-            for (int y = 0; y < lot.size; y++)
-                for (int x = 0; x < lot.size; x++) {
+        if (level == keep_to) {   // its floors are the kept start's end
+            add_stats(room->prefix_stats[level]);
+            scene.prefix_stats[level] = room->prefix_stats[level];
+            scene.floors_end[level] = uint32_t(kept);
+        } else {
+            for (const auto &t : order) {
+                if (!in_box(t.first, t.second))
+                    continue;
+                const size_t first = out.cmds.size();
+                draw_floor(out, p, content, sprites, lot, walls, t.first, t.second, level, rotation, stats);
+                tag_from(first, room_tag(level, t.first, t.second));
+            }
+            if (level == 0 && zoom == Zoom::Near && ground.blades) {
+                // The grass's ragged edge over a floor behind it (the original's, at the near zoom
+                // only: its blades poke up over the floor's front edges; none on snow).
+                const Image &fringe = grass_fringe_texture();
+                auto paved = [&](int x, int y) {
+                    if (x < 0 || y < 0 || x >= lot.size || y >= lot.size)
+                        return true;   // (off the lot: no grass to show)
                     const uint16_t f = lot.floor(x, y, 0);
-                    if (f == 0 || f == kFloorPool || f == kFloorWater)
-                        continue;
-                    for (const auto &side : kSide) {
-                        const int nx = x + side[0], ny = y + side[1];
-                        if (paved(nx, ny))
+                    return f != 0;
+                };
+                auto at = [&](float lx, float ly, float &sx, float &sy) {
+                    p.box(lx, ly, lot.ground(lx, ly), sx, sy);
+                    sx += p.m.cadge_w / 2.0f;
+                    sy += float(p.m.baseline);
+                };
+                static const int kSide[4][2] = { { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 } };
+                for (int y = 0; y < lot.size; y++)
+                    for (int x = 0; x < lot.size; x++) {
+                        const uint16_t f = lot.floor(x, y, 0);
+                        if (f == 0 || f == kFloorPool || f == kFloorWater)
                             continue;
-                        float ux, uy, vx, vy;
-                        at(float(x), float(y), ux, uy);
-                        at(float(nx), float(ny), vx, vy);
-                        if (vy <= uy)
-                            continue;   // the grass is behind the floor: no edge shows
-                        // The edge between them: its two corners.
-                        const float ex = side[0] ? float(x) + 0.5f * float(side[0]) : float(x) - 0.5f;
-                        const float ey = side[1] ? float(y) + 0.5f * float(side[1]) : float(y) - 0.5f;
-                        const float fx = side[0] ? ex : float(x) + 0.5f, fy = side[1] ? ey : float(y) + 0.5f;
-                        float ax, ay, bx, by;
-                        at(ex, ey, ax, ay);
-                        at(fx, fy, bx, by);
-                        const float h = float(fringe.height);
-                        const float px0[3] = { ax, bx, bx }, py0[3] = { ay + 1 - h, by + 1 - h, by + 1 };
-                        const float px1[3] = { bx, ax, ax }, py1[3] = { by + 1, ay + 1, ay + 1 - h };
-                        const float v0[3] = { 0, 0, h }, v1[3] = { h, h, 0 };
-                        if (grass_at(nx, ny) <= kBladesBelow)   // (no blades to poke over the edge)
-                            continue;
-                        const uint32_t c = grass_tint(grass_at(nx, ny), ground, grass_texture());
-                        const uint32_t tint[3] = { c, c, c };
-                        out.triangle(fringe, px0, py0, px0, v0, tint).room = kGrassLight;
-                        out.triangle(fringe, px1, py1, px1, v1, tint).room = kGrassLight;
+                        for (const auto &side : kSide) {
+                            const int nx = x + side[0], ny = y + side[1];
+                            if (paved(nx, ny))
+                                continue;
+                            float ux, uy, vx, vy;
+                            at(float(x), float(y), ux, uy);
+                            at(float(nx), float(ny), vx, vy);
+                            if (vy <= uy)
+                                continue;   // the grass is behind the floor: no edge shows
+                            // The edge between them: its two corners.
+                            const float ex = side[0] ? float(x) + 0.5f * float(side[0]) : float(x) - 0.5f;
+                            const float ey = side[1] ? float(y) + 0.5f * float(side[1]) : float(y) - 0.5f;
+                            const float fx = side[0] ? ex : float(x) + 0.5f, fy = side[1] ? ey : float(y) + 0.5f;
+                            float ax, ay, bx, by;
+                            at(ex, ey, ax, ay);
+                            at(fx, fy, bx, by);
+                            const float h = float(fringe.height);
+                            const float px0[3] = { ax, bx, bx }, py0[3] = { ay + 1 - h, by + 1 - h, by + 1 };
+                            const float px1[3] = { bx, ax, ax }, py1[3] = { by + 1, ay + 1, ay + 1 - h };
+                            const float v0[3] = { 0, 0, h }, v1[3] = { h, h, 0 };
+                            if (grass_at(nx, ny) <= kBladesBelow)   // (no blades to poke over the edge)
+                                continue;
+                            const uint32_t c = grass_tint(grass_at(nx, ny), ground, grass_texture());
+                            const uint32_t tint[3] = { c, c, c };
+                            out.triangle(fringe, px0, py0, px0, v0, tint).room = kGrassLight;
+                            out.triangle(fringe, px1, py1, px1, v1, tint).room = kGrassLight;
+                        }
                     }
-                }
+            }
+            scene.floors_end[level] = uint32_t(out.cmds.size());
+            scene.prefix_stats[level] = stats_since();
         }
-        scene.floors_end[level] = uint32_t(out.cmds.size());
         lap(prof.floors_ms);
         for (const auto &t : order) {
             if (!in_box(t.first, t.second))
@@ -1362,8 +1569,25 @@ LotScene build_lot_scene(const Lot &lot, Content &content, SpriteCache &sprites,
                 e = uint32_t(out.cmds.size());
     scene.projector = p;
     scene.bounds.reserve(scene.list.cmds.size());
-    for (const DrawCmd &cmd : scene.list.cmds)
-        scene.bounds.push_back(bounds_of(cmd));
+    for (size_t i = scene.bounds.size(); i < scene.list.cmds.size(); i++)   // (the kept start's are there)
+        scene.bounds.push_back(bounds_of(scene.list.cmds[i]));
+    LotScene::Made &m = scene.made;
+    m.valid = true;
+    m.lot = &lot;
+    m.lot_stamp = options.lot_stamp;
+    m.content = &content;
+    m.sprites = &sprites;
+    m.sprites_generation = sprites.generation();
+    m.zoom = zoom;
+    m.rotation = rotation;
+    m.top_level = top_level;
+    m.width = scene.width;
+    m.height = scene.height;
+    m.walls = options.walls;
+    m.roofs = options.roofs;
+    m.objects_later = options.objects_later;
+    m.off_x = p.off_x;
+    m.off_y = p.off_y;
     lap(prof.bounds_ms);
     return scene;
 }
@@ -3561,6 +3785,7 @@ bool draw_object_picture(DrawList &out, Content &content, SpriteCache &sprites, 
     // Its parts: a multi-tile object's master names it and the other definitions in its
     // file with the same master id are the tiles (as Vm::create_with_parts finds them).
     std::vector<LotObject> parts;
+    std::vector<uint16_t> part_subs;   // each part's SubIndex, to break ties by the file's own numbering
     const uint16_t master = info.objd.get(Objd::MasterID);
     if (master != 0 && info.objd.get(Objd::SubIndex) == 0xffff)
         for (const auto &entry : content.objects().by_guid) {
@@ -3581,16 +3806,39 @@ bool draw_object_picture(DrawList &out, Content &content, SpriteCache &sprites, 
             part.y = int16_t(oy);
             part.level = int16_t(o.objd.get(Objd::LevelOffset));
             parts.push_back(part);
+            part_subs.push_back(sub);
         }
     if (parts.empty()) {
         LotObject one;
         one.guid = info.guid;
         one.x = one.y = 0;
         parts.push_back(one);
+        part_subs.push_back(0);
     }
-    // Back to front, as on a lot.
-    std::stable_sort(parts.begin(), parts.end(),
-                     [](const LotObject &a, const LotObject &b) { return a.x + a.y < b.x + b.y; });
+    // Back to front, as on a lot. Two tiles of the same object can share a depth (the two middle
+    // tiles of a 2x2, a row of cages), and the parts come out of a hash map, whose order is not the
+    // same in another run or on another thread: the one drawn last won those pixels by chance and
+    // 37 of the 904 catalogue pictures were not the same twice (the aviary's and the terrarium's
+    // cages over each other, thousands of pixels; 2026-11-29). The file's own numbering settles it,
+    // as it settles the order the parts are made in on a lot (Vm::create_with_parts).
+    // TS_PART_ORDER_OLD=1: by depth alone, as before.
+    static const bool part_order_old = TS_ENV("TS_PART_ORDER_OLD") != nullptr;
+    std::vector<size_t> order(parts.size());
+    for (size_t i = 0; i < order.size(); i++)
+        order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const int da = parts[a].x + parts[a].y, db = parts[b].x + parts[b].y;
+        if (da != db)
+            return da < db;
+        return !part_order_old && part_subs[a] < part_subs[b];
+    });
+    {
+        std::vector<LotObject> sorted;
+        sorted.reserve(parts.size());
+        for (size_t i : order)
+            sorted.push_back(parts[i]);
+        parts = std::move(sorted);
+    }
     // From `first` out (the catalogue asks for the medium zoom for every item, further out only
     // when even that doesn't fit the box: with the nearest zoom that fit, a slightly shorter
     // counter, the Tiled Counter, came out at the near zoom beside the others at the medium, a

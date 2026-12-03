@@ -110,10 +110,13 @@ bool thick_tr(const WallPainter::View &v)
 } // namespace
 
 WallPainter::WallPainter(const Lot &lot, Content &content, SpriteCache &sprites, const Projector &projector,
-                         WallMode mode, int top_level, const std::vector<uint16_t> *cut_rooms)
+                         WallMode mode, int top_level, const std::vector<uint16_t> *cut_rooms, const RoomMap *top_rooms)
     : lot_(lot), content_(content), sprites_(sprites), p_(projector), zoom_index_(projector.m.zoom_index),
       rotation_(projector.rotation & 3), mode_(mode), top_level_(top_level)
 {
+    auto shared = std::make_shared<Shared>();
+    shared_ = shared;   // (read by base() below; filled in here, and only read once this constructor is done)
+    std::vector<View> *views_ = shared->views;
     for (int level = 0; level < kLotLevels; level++) {
         views_[level].resize(size_t(W) * W);
         for (size_t i = 0; i < views_[level].size(); i++) {
@@ -182,10 +185,56 @@ WallPainter::WallPainter(const Lot &lot, Content &content, SpriteCache &sprites,
 
     cutaway_.assign(size_t(W) * W, false);
     if (top_level_ >= 0 && top_level_ < kLotLevels)
-        make_cutaway(top_level_, cut_rooms);
-    for (int level = 0; level < kLotLevels; level++)
-        make_cuts_and_junctions(level);
-    list_wants();
+        make_cutaway(top_level_, cut_rooms, top_rooms);
+    for (int level = 0; level < kLotLevels; level++) {
+        std::shared_ptr<const LevelCuts> made = make_cuts_and_junctions(level);
+        levels_[level] = made;
+        if (!level_cut(level))
+            shared->uncut[level] = made;   // (for the painters made from this one)
+    }
+    list_wants(shared->wants);
+}
+
+// A cutaway move (the cursor into another room) or another storey made the whole painter again: the walls as the
+// lot has them (two storeys' 4,096 tiles copied, the doors' and windows' holes put in), the rooms worked out a
+// second time for the cutaway, both storeys' cuts and caps, and the faces the other angles want (four angles'
+// walk of every wall): 13-15 ms of the Vita's 50-100 ms scene rebuild, where only the cut storey's cuts and caps
+// depend on the rooms cut (the 2026-11-27 study of the rebuild's parts). Now the rest is shared with the painter
+// before. (The faces wanted are the ones the first painter's cutaway would turn into: a list of faces to make
+// ahead in the frames' slack, not what is drawn; a face not made ahead is made when drawn, the same.)
+// TS_WALLS_KEEP_OLD=1: the whole painter made at each rebuild, as before.
+WallPainter::WallPainter(const WallPainter &before, WallMode mode, int top_level, const std::vector<uint16_t> *cut_rooms,
+                         const RoomMap *top_rooms)
+    : lot_(before.lot_), content_(before.content_), sprites_(before.sprites_), p_(before.p_), zoom_index_(before.zoom_index_),
+      rotation_(before.rotation_), mode_(mode), top_level_(top_level), shared_(before.shared_)
+{
+    cutaway_.assign(size_t(W) * W, false);
+    if (top_level_ >= 0 && top_level_ < kLotLevels)
+        make_cutaway(top_level_, cut_rooms, top_rooms);
+    for (int level = 0; level < kLotLevels; level++) {
+        if (level_cut(level))
+            levels_[level] = make_cuts_and_junctions(level);
+        else if (shared_->uncut[level])
+            levels_[level] = shared_->uncut[level];   // (an uncut storey's are the same whatever is cut on the other)
+        else if (before.levels_[level] && !before.level_cut(level))
+            levels_[level] = before.levels_[level];
+        else
+            levels_[level] = make_cuts_and_junctions(level);
+    }
+}
+
+bool WallPainter::shares_with(const Lot &lot, const Content &content, const SpriteCache &sprites, const Projector &projector) const
+{
+    return &lot == &lot_ && &content == &content_ && &sprites == &sprites_ && projector.m.zoom_index == p_.m.zoom_index &&
+           (projector.rotation & 3) == rotation_ && projector.off_x == p_.off_x && projector.off_y == p_.off_y;
+    // (The metrics are the zoom's own: metrics(zoom).)
+}
+
+bool WallPainter::level_cut(int level) const
+{
+    if (level != top_level_)
+        return false;
+    return std::find(cutaway_.begin(), cutaway_.end(), true) != cutaway_.end();
 }
 
 bool WallPainter::cut(int x, int y, int level) const
@@ -195,7 +244,7 @@ bool WallPainter::cut(int x, int y, int level) const
 
 bool WallPainter::edge_cut(int x, int y, int segment, int level) const
 {
-    if (level != top_level_ || level < 0 || level >= kLotLevels || cuts_[level].empty())
+    if (level != top_level_ || level < 0 || level >= kLotLevels || !levels_[level] || levels_[level]->cuts.empty())
         return false;
     // The piece belongs to the tile on its north or west side (make_cuts_and_junctions).
     int px = x, py = y;
@@ -209,14 +258,14 @@ bool WallPainter::edge_cut(int x, int y, int segment, int level) const
     }
     if (!in_lot(px, py))
         return false;
-    const Cuts &c = cuts_[level][size_t(px) + size_t(py) * W];
+    const Cuts &c = levels_[level]->cuts[size_t(px) + size_t(py) * W];
     return (left ? c.tl : c.tr) != Up;
 }
 
 // VMArchitectureTools.GenerateRoomCut: a tile is cut when a room to cut lies just beyond it,
 // away from the camera: those in `cut_rooms` (the game's, following the cursor), or with
 // none given every indoor room.
-void WallPainter::make_cutaway(int level, const std::vector<uint16_t> *cut_rooms)
+void WallPainter::make_cutaway(int level, const std::vector<uint16_t> *cut_rooms, const RoomMap *given)
 {
     if (mode_ == WallMode::Down) {
         cutaway_.assign(cutaway_.size(), true);
@@ -224,7 +273,10 @@ void WallPainter::make_cutaway(int level, const std::vector<uint16_t> *cut_rooms
     }
     if (mode_ == WallMode::Up)
         return;
-    const RoomMap rooms = build_rooms(lot_, level);
+    RoomMap made;
+    if (!given)
+        made = build_rooms(lot_, level);
+    const RoomMap &rooms = given ? *given : made;
     static const int kAway[4][2] = { { -1, -1 }, { -1, 1 }, { 1, 1 }, { 1, -1 } };
     const int dx = kAway[rotation_][0], dy = kAway[rotation_][1];
     auto empty = [&](int x, int y) { return !in_lot(x, y) || base(x, y, level).segments == 0; };
@@ -254,10 +306,13 @@ void WallPainter::make_cutaway(int level, const std::vector<uint16_t> *cut_rooms
 }
 
 // WallComponent.GenerateWallData: how each wall is cut, and the junction caps.
-void WallPainter::make_cuts_and_junctions(int level)
+std::shared_ptr<WallPainter::LevelCuts> WallPainter::make_cuts_and_junctions(int level) const
 {
-    cuts_[level].assign(size_t(W) * W, Cuts());
-    junctions_[level].assign(size_t(W) * W, {});
+    auto made = std::make_shared<LevelCuts>();
+    std::vector<Cuts> &cuts = made->cuts;
+    std::vector<std::vector<Junction>> &junctions = made->junctions;
+    cuts.assign(size_t(W) * W, Cuts());
+    junctions.assign(size_t(W) * W, {});
     std::vector<uint8_t> up(size_t(W) * W, 0), down(size_t(W) * W, 0);
     const bool can_cut = level == top_level_;
     auto at = [](int x, int y) { return size_t(x) + size_t(y) * W; };
@@ -320,7 +375,7 @@ void WallPainter::make_cuts_and_junctions(int level)
                     }
                 }
             }
-            cuts_[level][at(x, y)] = r;
+            cuts[at(x, y)] = r;
 #if !defined(__vita__)
             if (static const char *ct = TS_ENV("TS_CUT_TILE"); ct && can_cut) {   // debug: "x y": how that tile's walls were cut
                 int cx = -1, cy = -1;
@@ -384,14 +439,15 @@ void WallPainter::make_cuts_and_junctions(int level)
                     best_y = ty;
                 }
             }
-            junctions_[level][at(best_x, best_y)].push_back({ x, y, flags, is_up });
+            junctions[at(best_x, best_y)].push_back({ x, y, flags, is_up });
         }
+    return made;
 }
 
 // WallComponent.RotateCuts.
 WallPainter::Cuts WallPainter::rotated_cuts(int x, int y, int level) const
 {
-    const std::vector<Cuts> &cuts = cuts_[level];
+    const std::vector<Cuts> &cuts = levels_[level]->cuts;
     auto flip = [](Cut c) { return c == DownLeftUpRight ? DownRightUpLeft : c == DownRightUpLeft ? DownLeftUpRight : c; };
     const Cuts in = cuts[size_t(x) + size_t(y) * W];
     if (base(x, y, level).segments >= 16) {   // diagonals just flip on the two far rotations
@@ -532,7 +588,7 @@ WallPainter::View WallPainter::rotated(int x, int y, int level) const
 // The faces draw() would ask for at each of the other camera angles, in the order the angles
 // come (R turns), as draw_side and the diagonal case pick them: the same keys, so a turn finds
 // them made.
-void WallPainter::list_wants()
+void WallPainter::list_wants(std::vector<Want> &wants_)
 {
     std::set<std::array<uint32_t, 3>> seen;
     auto want = [&](uint16_t pattern, StyleRef style, int side, bool down) {
@@ -610,6 +666,7 @@ void WallPainter::list_wants()
 int WallPainter::warm_faces(double budget_ms)
 {
     const auto t0 = ts::FastClock::now();
+    const std::vector<Want> &wants_ = shared_->wants;
     while (warmed_ < wants_.size()) {
         const Want &w = wants_[warmed_++];
         face_image(w.pattern, w.style, w.side, w.down);
@@ -862,7 +919,7 @@ void WallPainter::draw(DrawList &out, int x, int y, int level, PaintStats &stats
     // (Looked up once: by name, for each of the 8,192 tiles of a scene, the index lookup alone was
     // most of the scene rebuild's "walls" at Solana on the Vita, 160-230 ms a camera turn.)
     static const FileRef *const globals = content_.file("walls.iff");
-    for (const Junction &j : junctions_[level][size_t(x) + size_t(y) * W]) {
+    for (const Junction &j : levels_[level]->junctions[size_t(x) + size_t(y) * W]) {
         const int frame = kJunctionFrames.frame[rotate_junction(rotation_, j.flags)];
         const Image *img = globals && frame >= 0
                                ? sprites_.spr(*globals, uint16_t(kJunctionBase + zoom_index_), uint32_t(frame))

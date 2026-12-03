@@ -74,6 +74,14 @@ struct Image {
     // Decoded from a sprite's palette indices (SPR2, SPR#), not a picture made here (walls' faces, the ground,
     // the interface): the atlas's count of what an indexed page could hold (2026-11-18, measuring).
     bool from_palette = false;
+    // The mean of its z-buffer where it shows, worked out once and kept with the picture itself
+    // (render/lot_painter.cpp sorts an object's layers by it). It used to be kept in a table by the
+    // Image's ADDRESS, which is only as good as that Image's life: a sprite cache made for one
+    // catalogue picture and let go gives its addresses back, the next picture's sprites land on
+    // them, and the table answered with the old sprite's depth. The layers then merged in another
+    // order and the picture came out differently (the fridge's door at another angle): 70 to 100 of
+    // the 904 catalogue pictures were not the same twice (2026-11-29).
+    mutable float mean_z = -1.0f;
     // Whether its pixels are here: a trim lets go of a cached picture's pixels and keeps the Image
     // (its address is what draw lists hold); one without draws nothing.
     bool has_pixels() const { return width > 0 && height > 0 && rgba.size() >= size_t(width) * size_t(height); }

@@ -37,8 +37,28 @@ constexpr int kStep[8][2] = { { 0, -1 }, { 1, -1 }, { 1, 0 }, { 1, 1 }, { 0, 1 }
 
 // ---------------------------------------------------------------- animation
 
+// The first of an object's four animation tables. Always STR# 129, as the exe: its lookup (the person's method at
+// vtable +0x12c, FUN_005d1d20 -> FUN_006627a0) takes the table by the two ages alone, from four fixed numbers in
+// the code owner's file: 0x81 for an adult, 0x82 a child, 0x83 an adult with a child, 0x84 a child with an adult
+// (FUN_00595c30, FUN_005960e0, FUN_00595c60, FUN_00596110). It never reads the OBJD's "animation table" number.
+// Ours started from that number, which is 128 in the files of the game's people and pets (1,077 of them; 0 or 129
+// everywhere else), so each of their tables was taken one too low: an adult's missed (no STR# 128) and was found
+// again at 129, but a child got the adult's table. The paper carrier is a child: where her own table (130, "c2o")
+// has "C2O-newspaper-pullout" she was given 129's "d2o-stand-bark-thrice", a dog's, which the rule in animate_sim
+// (2026-11-27) then refused: the two events that pull the paper out and drop it never came, and every delivery left
+// a hidden paper and nothing to see (the owner, 2026-12-01). The janitors' and the butler's files do have a STR# 128,
+// labelled by its makers "Frickin useless table": ours read that one. TS_ANIM_TABLE_OLD=1: the OBJD's number.
+uint16_t animation_table_base(const CodeOwner &code)
+{
+    static const bool table_old = TS_ENV("TS_ANIM_TABLE_OLD") != nullptr;
+    if (!table_old)
+        return 129;
+    const uint16_t base = code.object ? code.object->objd.get(Objd::AnimationTableID) : 0;
+    return base ? base : uint16_t(129);
+}
+
 // An animation from one of the tables Animate Sim addresses: the code
-// owner's (its OBJD's animation table, else STR# 129), or global ones.
+// owner's (STR# 129 and the three after it, by the ages), or global ones.
 const CharAnimation *animation_for(Frame &f, int source, int id)
 {
     Vm &vm = f.vm();
@@ -58,9 +78,7 @@ const CharAnimation *animation_for(Frame &f, int source, int id)
     const CodeOwner &code = source == 4 ? so_owner : f.owner;
     // The table asked first (the object's, by the ages of me and the other), for the key of the
     // answers kept (Vm::animations_found). TS_ANIM_LOOKUP_OLD=1: looked up afresh every time.
-    uint16_t base = code.object ? code.object->objd.get(Objd::AnimationTableID) : 0;
-    if (base == 0)
-        base = 129;
+    const uint16_t base = animation_table_base(code);
     uint16_t t = 0;
     if (source == 0 || source == 4) {
         auto is_child = [](const Entity *e) { return e && e->person && e->person_data[58] > 0 && e->person_data[58] < 18; };
@@ -201,9 +219,7 @@ int read_ahead_animations(Vm &vm, const Entity &caller, const CodeOwner &code, c
         }
     }
     auto has_strings = [](const StringTable *t) { return t && t->get(0); };
-    uint16_t base = code.object ? code.object->objd.get(Objd::AnimationTableID) : 0;
-    if (base == 0)
-        base = 129;
+    const uint16_t base = animation_table_base(code);
     const bool child = caller.person && caller.person_data[58] > 0 && caller.person_data[58] < 18;
     const uint16_t t = uint16_t(base + (child ? 1 : 0));
     const StringTable *own = nullptr;
@@ -263,6 +279,40 @@ Exit animate(Frame &f, const uint8_t *op)
     const int id = id_from_param ? (u16(op, 0) < f.args.size() ? f.args[u16(op, 0)] : 0) : u16(op, 0);
     const int mode = (flags & 1) | ((flags >> 3) & 2);
     Vm &vm = f.vm();
+    // An animation that is not played (none by that number, or another body's: both below) still hands over the
+    // events its instruction expects, as the exe: one that cannot start has animation 0x25 started in its place,
+    // and at the end, while fewer events than expected were given, "deficient in events. Firing substitute event
+    // #" (FUN_005d6380, sims.c 367751-367852). Ours answered "over" with none, so a script whose work hangs on an
+    // event skipped it without a word: the paper carrier's drop is her animation's event 1 (2026-12-01; her
+    // animation itself is found again, animation_table_base, so this is for the next one). Only where events are
+    // expected and the instruction waits for the animation (modes 0 and 3): the events one at a time, then half a
+    // second in place of the animation's length, so a loop round it runs as often as one round a short animation
+    // and not every tick. With no events expected: "over" at the next tick, as before.
+    // TS_ANIM_UNPLAYED_OLD=1: no events, as before.
+    auto unplayed = [&]() -> Exit {
+        static const bool unplayed_old = TS_ENV("TS_ANIM_UNPLAYED_OLD") != nullptr;
+        if (unplayed_old || expected == 0 || (mode != 0 && mode != 3) || f.thread->is_check)
+            return Exit::GotoTrueNextTick;
+        if (sim.unplayed_op != op || vm.ticks - sim.unplayed_from > 900) {   // (another instruction's, or one left half done long ago)
+            sim.unplayed_op = op;
+            sim.unplayed_from = vm.ticks;
+            sim.unplayed_events = 0;
+        }
+        if (sim.unplayed_events < expected) {
+            const int16_t code = sim.unplayed_events++;
+            if (store_in_local)
+                set(f, Local, local_event, code);
+            else
+                set(f, Parameters, 0, code);
+            if (TS_ENV("TS_ANIM_START") || TS_ENV("TS_ANIMATE"))   // debug
+                std::printf("tick %u animate #%d: not played, event %d of %d handed over\n", unsigned(vm.ticks), int(sim.id), int(code), int(expected));
+            return Exit::GotoFalse;
+        }
+        if (vm.ticks - sim.unplayed_from < 15)
+            return Exit::ContinueNextTick;
+        sim.unplayed_op = nullptr;
+        return Exit::GotoTrue;
+    };
     // How fast what this starts plays, in frames a tick, as the exe's animation clock
     // (FUN_0057c360: ticks x 50 ms, the tick's 42 x 1.2; x 42 with flag 0x80) over 33 ms frames:
     // 1.5, or 1.26. Hurryable ones (flag 0x40) go at the walker's rate (FUN_005cf460: 1.4, 2.8 when
@@ -330,6 +380,32 @@ Exit animate(Frame &f, const uint8_t *op)
         vm.animation_sync = false;
     }
     sim.anim_waits = 0;
+    // A person's animation asked of an animal, or an animal's of a person: not played (the pose kept, as a
+    // missing one). The socials' common code idles whoever waits with the people's "a2o-idle-armsdown-breathe"
+    // (Skunk - Pet - Person B > common Person B entry > wait for Person A...): on the skunk's four-legged
+    // skeleton, whose bones carry the people's names, it stood Henri LeStanc upright on his hind legs until
+    // Lisa reached him (the user's main Vita, 2026-11-26: "the skunk is stood up like a sim when i went to
+    // interact with it with Pet"; a dog or a cat waiting for its Sim the same way). The names say whose they
+    // are: "a2o-", "c2o-" a person's, "d2a-", "k2o-" a dog's and a cat's (the walk table's rule, set_body_animations:
+    // a cat's walk with a2o-walking-half-loop in it "stood it up on its hind legs"). TS_ANIM_BODY_OLD=1: played.
+    if (anim && !TS_ENV("TS_ANIM_BODY_OLD")) {
+        auto body = [](const std::string &name) -> char {
+            return name.size() > 3 && name[1] == '2' && name[3] == '-' ? name[0] : char(0);
+        };
+        char mine = 0;
+        for (const std::string &s : sim.walk_animations)
+            if ((mine = body(s)) != 0)
+                break;
+        const char its = body(anim->name);
+        auto animal = [](char c) { return c == 'd' || c == 'k'; };
+        // (Between a dog and a cat the game shares them: a cat eats from the bowl with "d2o-petbowl-eat-...",
+        // the shop's pens move their dogs with "k2o-displaypen-...". Only a person's against an animal's.)
+        if (mine && its && animal(mine) != animal(its)) {
+            if (TS_ENV("TS_ANIM_START") || TS_ENV("TS_QUEUE_WHY"))   // debug
+                std::printf("animate: #%d (a '%c' body) not given %s\n", int(sim.id), mine, anim->name.c_str());
+            return unplayed();
+        }
+    }
     if (TS_ENV("TS_ANIM_START") && (sim.animations.empty() || sim.animations.front().anim != anim))   // debug
         std::printf("tick %u #%d animate %d (source %d) %s%s mode %d (carry %s%s, hand %s)\n", unsigned(vm.ticks), int(sim.id), id,
                     int(source), anim ? anim->name.c_str() : "(missing)", backwards ? " backwards" : "", mode,
@@ -350,7 +426,7 @@ Exit animate(Frame &f, const uint8_t *op)
                             a.z, b.x, b.y, b.z);
             }
     if (!anim)
-        return Exit::GotoTrueNextTick;   // as FreeSO: a missing one waits a tick, so a loop round it can't spin
+        return unplayed();   // (with no events expected: a missing one waits a tick, as FreeSO, so a loop round it can't spin)
     if (mode == 1) {   // play looping and carry on (FreeSO)
         sim.animations.clear();
         sim.animations.emplace_back(anim, backwards);
@@ -1454,6 +1530,14 @@ Exit find_location_for(Frame &f, const uint8_t *op)
                         return false;
                 }
             }
+            // A thing with no extent of its own (its flag: the fight's Smoke sets it in its init, "me 8 set flag
+            // 3") is in nobody's way and nothing is in its: it goes over a door's tile, a chair, a counter. Ours
+            // tested it like any object, so a fight started beside the front door had its cloud refused ("(26, 25)
+            // taken by Door - front part 2"), the cloud removed and the fight given up: the two stood idle for ten
+            // seconds (found checking the cloud for the user, 2026-11-25). TS_FIND_ZERO_OLD=1: as before.
+            static const bool zero_old = TS_ENV("TS_FIND_ZERO_OLD") != nullptr;
+            if (!zero_old && (uint16_t(p->value(VarFlags)) & FlagHasZeroExtent))
+                continue;
             for (auto &e : vm.entities) {
                 // A Sim takes the tile too, unless the object goes right on its reference (mode 2:
                 // the ghost, the fight's cloud) or may overlap (flag 2): the genie's pot of gold, its
@@ -2471,7 +2555,81 @@ int seat_exit_side(const Vm &vm, const Entity &sim, const Entity &seat, int x, i
 bool take_ladder(Frame &f, Exit &result);
 
 Exit push_person_routine(Frame &f, uint16_t id);
-bool ask_to_move(Vm &vm, Entity &sim, Entity &blocker, bool *asked_already = nullptr, bool all_round = false);
+Exit route_failed(Frame &f, int code, const Entity *blocker, bool failure_trees);
+bool ask_to_move(Vm &vm, Entity &sim, Entity &blocker, bool *asked_already = nullptr, bool all_round = false,
+                 const Frame *walk = nullptr);
+
+// Who yields when a walk meets another Sim, as the exe's routing frame has it (FUN_005f7950, sims.c 391262, states 6
+// and 0xe; FUN_005f07e0, 386310; FUN_005f3830, 388589). The walker plans again; stopped again in the same place, it
+// asks the one in the way to move and waits for them up to a hundred ticks, plans once more, and fails. Nobody is
+// pushed, nobody walked through, and a staircase is no different from a floor. Four things of it were not ours:
+// the wait is itself a script of the walker's, looked up by its name (FUN_005ae540: their own file, their
+// semi-global, the global one), and one who has none doesn't wait at all; whoever is waiting on someone they asked
+// can't be asked in turn; the request goes with the walk that made it; and whoever has been asked is known by their
+// queue, not by the Destination left lying there. TS_ASK_MOVE_OLD=1: as before all four (and the way straight on,
+// in ask_to_move).
+// The pair at the Goths' stair top came of the first two. Only the people's semi-globals have "route ask to move
+// animation" and "route waiting animation"; the cats', the dogs' and the dragons' have neither, and Burnie, on the
+// one tile off the pad, wanting down, stood a hundred ticks at a time asking Bella to leave it, while she, who could
+// leave it only past him, asked him back and waited on that. (That he refuses when asked is the game's own, and not
+// this: a cat is refused the Destination's "Move", FUN_0060b110, 408156-408215: TS_PET_START_OLD.)
+bool ask_rules_old()
+{
+    static const bool old = TS_ENV("TS_ASK_MOVE_OLD") != nullptr;
+    return old;
+}
+
+// Whether a walk of theirs waits when it has asked someone to move (the scripts above).
+bool waits_for_others(Vm &vm, const Entity &sim)
+{
+    constexpr uint16_t kRouteWaiting = 8276, kAskToMove = 8302;
+    if (ask_rules_old())
+        return true;
+    for (uint16_t id : { kAskToMove, kRouteWaiting })
+        if (const Routine *r = vm.routine(sim.code, id); r && r->name.rfind("route ", 0) == 0)
+            return true;
+    return false;
+}
+
+// Whether their walk has asked someone to move and goes on (its instruction still on the stack): FUN_005f3830 asks
+// the routing frame on top of theirs (5f3893-5f38cb).
+bool asking(const Entity &sim)
+{
+    const auto &r = sim.route;
+    return !ask_rules_old() && r.move_asked != 0 && sim.thread && r.move_depth > 0 && sim.thread->stack.size() >= r.move_depth &&
+           sim.thread->stack[r.move_depth - 1].routine == r.move_routine && sim.thread->stack[r.move_depth - 1].ip == r.move_ip;
+}
+
+// The walk that asked is over, however it ended: the one asked is let off, the order dropped or the one under way
+// cancelled (FUN_005f7950's end, 5f8a47-5f8a67, FUN_005f4800).
+void withdraw_ask(Vm &vm, Entity &sim)
+{
+    auto &route = sim.route;
+    Entity *asked = route.move_asked ? vm.entity(route.move_asked) : nullptr;
+    const uint16_t order = route.move_order;
+    route.move_asked = 0;
+    route.move_order = 0;
+    if (!ask_rules_old() && asked && order && !asked->dead && asked->thread)
+        asked->thread->cancel(order);
+}
+
+// A walk instruction of theirs has ended. If it was the walk aside someone asked for, that one waits no longer: it
+// plans again now (5f89b4-5f8a30, the frame's +0x90 cleared; state 0xe).
+void walk_over(Vm &vm, Entity &sim)
+{
+    withdraw_ask(vm, sim);
+    if (ask_rules_old() || !sim.thread)
+        return;
+    const QueuedAction *doing = sim.thread->running();
+    if (!doing || doing->interaction != 3)
+        return;
+    for (const auto &e : vm.entities)
+        if (e->person && e->route.move_asked == int16_t(sim.id) && e->route.move_order == doing->uid) {
+            e->route.move_asked = 0;
+            e->route.move_order = 0;
+            e->route.move_done = true;
+        }
+}
 
 // No way to (x, y): the Sim near the walker whose leaving opens one, as the exe's routing frame
 // looks for before it fails a walk (FUN_005f07e0 with FUN_0060fa70's candidates: people within 3
@@ -2489,6 +2647,8 @@ Entity *person_opening_way(Vm &vm, Entity &sim, int16_t x, int16_t y, const Enti
         const float dx = float(e.x16 - sim.x16) / 16, dy = float(e.y16 - sim.y16) / 16, d = dx * dx + dy * dy;
         if (d > 9.0f || vm.room_at(e.level, e.tile_x(), e.tile_y()) != room)
             continue;
+        if (asking(e))   // (can't be asked: the next whose leaving opens a way, as FUN_005f07e0 goes on to)
+            continue;
         near.push_back({ d, &e });
     }
     std::sort(near.begin(), near.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -2504,6 +2664,44 @@ Entity *person_opening_way(Vm &vm, Entity &sim, int16_t x, int16_t y, const Enti
 }
 
 // Starts or continues a walk for the instruction in `f`.
+// A walk held up by another Sim asks its queue at every pass, as a walk under way does. The exe's routing frame
+// begins each pass of its two waits with the queue's test (FUN_005f7950 states 0xd and 0xe, sims.c 391613 and
+// 391645: FUN_005f4eb0, "is something more important waiting", then the walk ends with result 4, interrupted),
+// and the start of a walk likewise (state 1, 391405). Ours asked only while a walk was moving (route_progress):
+// a Sim with no way because of someone standing in it, or with someone on the spot it goes to, was deaf to its
+// queue for as long as that lasted, and a walk that found no way at once never asked at all. The burglar, his
+// way out held by the officer come to arrest him, never took up his half of the arrest, queued at the highest
+// priority; the officer waited for it for good, and the alarm rang on (the owner, 2026-12-01).
+// True, with `out` to return: what waits starts on top of the walk (a Sim in its own main: attempt_push, as a
+// walk under way does it) or the walk ends as interrupted. No time limit is added: the exe has none there.
+// TS_HELD_WALK_DEAF_OLD=1: not asked, as before.
+static bool held_walk_gives_way(Frame &f, Exit &out)
+{
+    static const bool deaf_old = TS_ENV("TS_HELD_WALK_DEAF_OLD") != nullptr;
+    Entity &sim = *f.caller;
+    if (deaf_old || !sim.person || !sim.thread || !sim.thread->input_waiting())
+        return false;
+    auto &route = sim.route;
+    route.state = Entity::Route::Idle;
+    route.path.clear();
+    route.opening_asked = 0;   // (a walk after this one asks again: the exe's frame starts afresh each walk)
+    route.spot_asked = 0;
+    withdraw_ask(f.vm(), sim);   // (and whoever was asked to move is let off)
+    play_standing(f.vm(), sim);
+    static const bool cut_main = TS_ENV("TS_CUT_MAIN_WALKS") != nullptr;   // (as route_progress)
+    if (!cut_main && !f.action_tree && sim.thread->attempt_push()) {
+        if (TS_ENV("TS_QUEUE_WHY"))   // debug
+            std::printf("walk: #%d, held up, gives way to what it was asked (from its main)\n", int(sim.id));
+        out = Exit::Continue;   // (`f` may have moved: nothing of it touched)
+        return true;
+    }
+    if (TS_ENV("TS_QUEUE_WHY"))   // debug
+        std::printf("walk: #%d, held up, ends for what it was asked\n", int(sim.id));
+    route.last_failure = 4;   // interrupted
+    out = route_failed(f, 4, nullptr, false);
+    return true;
+}
+
 Exit walk_to(Frame &f, int16_t x, int16_t y, int face, const Entity *target)
 {
     Entity &sim = *f.caller;
@@ -2559,12 +2757,44 @@ Exit walk_to(Frame &f, int16_t x, int16_t y, int face, const Entity *target)
                 return out;
         }
     }
-    // Doors shut for another walk instruction's sake don't stay shut for this one.
-    if (route.shut_routine != f.routine || route.shut_ip != f.ip || route.shut_depth != f.thread->stack.size())
-        route.shut_doors.clear();
+    // Doors shut for another walk instruction's sake don't stay shut for this one: but they do stay shut
+    // through the walks that run ABOVE the walk that shut them, a door's own walks first of all.
+    // The exe keeps a failed door's mark on the door, by the walker (FUN_006321d0 writes 1101.0 at the walker's
+    // route number, FUN_00632290 passes over a door so marked), and wipes a walker's marks in one place only:
+    // where a walk that has no door yet works out its way between rooms (FUN_005f7950 case 2, FUN_00632a30 ->
+    // FUN_00631cc0). A walk to a door from inside that door's own routine never gets there (case 1 sends it
+    // to state 7, the direct walk), nor does a walk within a room. So a door that refused stays out of the
+    // running for the whole of the walk that met it, through every other door on the way.
+    // Ours emptied the list as soon as ANY other walk instruction started, and the next door's own routine
+    // starts two: the first door was forgotten on the way through the second, the walk planned from the far
+    // side came straight back for it, and the walker went round for good with another way out standing open
+    // (a puddle outside the front door, the back door through the kitchen: the owner, 2026-12-01).
+    // Now the list is emptied when the walk that shut them is no longer under this one, or when this one
+    // would work out a way between rooms of its own (to another room, and not one of a door's own walks).
+    // TS_SHUT_DOORS_OLD=1: emptied by any other walk, as before.
+    if (!route.shut_doors.empty() &&
+        (route.shut_routine != f.routine || route.shut_ip != f.ip || route.shut_depth != f.thread->stack.size())) {
+        static const bool shut_old = TS_ENV("TS_SHUT_DOORS_OLD") != nullptr;
+        bool keep = false;
+        if (!shut_old) {
+            const std::vector<Frame> &stack = f.thread->stack;
+            const bool under = route.shut_depth >= 1 && stack.size() > route.shut_depth &&
+                               stack[route.shut_depth - 1].routine == route.shut_routine && stack[route.shut_depth - 1].ip == route.shut_ip;
+            const bool a_doors_own = route.door_depth && stack.size() > route.door_depth;
+            const bool between_rooms =
+                f.vm().room_at(sim.level, x / 16, y / 16) != f.vm().room_at(sim.level, sim.tile_x(), sim.tile_y());
+            keep = under && (a_doors_own || !between_rooms);
+        }
+        if (TS_ENV("TS_DOORS"))   // debug
+            std::printf("walk: #%d starts another walk with %lu doors shut: %s\n", int(sim.id), (unsigned long)route.shut_doors.size(),
+                        keep ? "kept (the walk that shut them is under this one)" : "let go");
+        if (!keep)
+            route.shut_doors.clear();
+    }
     route.routine = f.routine;
     route.ip = f.ip;
     route.depth = f.thread->stack.size();
+    route.to_stairs = false;
     route.next = 0;
     route.face = face;
     route.entry_object = nullptr;
@@ -2589,9 +2819,18 @@ Exit walk_to(Frame &f, int16_t x, int16_t y, int face, const Entity *target)
                     unsigned(vm.room_at(sim.level, sim.tile_x(), sim.tile_y())), x / 16.0, y / 16.0,
                     unsigned(vm.room_at(sim.level, x / 16, y / 16)), target && target->info ? target->info->label.c_str() : "-",
                     f.routine ? f.routine->name.c_str() : "?", way ? "a way" : "no way", unsigned(route.path.size()));
+        std::printf("   doors shut for this walk: %lu; the way:", (unsigned long)route.shut_doors.size());   // (and each step of it, in tiles)
+        for (const auto &step : route.path)
+            std::printf(" (%.1f, %.1f)", step.first / 16.0, step.second / 16.0);
+        std::printf("\n");
     }
     if (way)
         route.opening_asked = 0;
+    // No way: the queue first (held_walk_gives_way), whether someone is asked to move, waited for, or the
+    // walk fails outright.
+    if (!way)
+        if (Exit out; held_walk_gives_way(f, out))
+            return out;
     // No way, but one Sim near would open it by stepping aside: asked first, and waited for up to a
     // hundred ticks, the walk planned again each time (the exe's routing frame, FUN_005f07e0, before
     // the failure). Ours failed at once with the balloon (the routing audit, 2026-11-04).
@@ -2600,7 +2839,10 @@ Exit walk_to(Frame &f, int16_t x, int16_t y, int face, const Entity *target)
             constexpr uint16_t kRouteWaiting = 8276, kAskToMove = 8302;
             if (route.opening_asked != int16_t(opener->id)) {
                 bool asked_already = false;
-                if (ask_to_move(vm, sim, *opener, &asked_already, false) || asked_already) {
+                const bool asked_now = ask_to_move(vm, sim, *opener, &asked_already, false, &f);
+                if (!waits_for_others(vm, sim)) {
+                    withdraw_ask(vm, sim);   // (the walk fails now, and the request with it)
+                } else if (asked_now || asked_already) {
                     if (TS_ENV("TS_QUEUE_WHY"))   // debug
                         std::printf("walk: #%d has no way; asks #%d, who'd open one, to move\n", int(sim.id),
                                     int(opener->id));
@@ -2612,7 +2854,7 @@ Exit walk_to(Frame &f, int16_t x, int16_t y, int face, const Entity *target)
                         return push_person_routine(f, kAskToMove);
                 }
             }
-            if (route.opening_asked == int16_t(opener->id) && vm.ticks - route.opening_start < 100) {
+            if (route.opening_asked == int16_t(opener->id) && vm.ticks - route.opening_start < 100 && !route.move_done) {
                 route.state = Entity::Route::Idle;   // (the instruction plans afresh when it runs again)
                 if (route.waited_at == vm.ticks)
                     return Exit::ContinueNextTick;
@@ -2629,6 +2871,8 @@ Exit walk_to(Frame &f, int16_t x, int16_t y, int face, const Entity *target)
             std::sscanf(map, "%d %d %d %d", &b[0], &b[1], &b[2], &b[3]);
             std::printf("route map, #%d (%d, %d) to (%d, %d), level %d:\n%s", int(sim.id), sim.tile_x(), sim.tile_y(), x / 16, y / 16, int(sim.level), route_map(vm, sim, sim.level, b[0], b[1], b[2], b[3]).c_str());
         }
+        if (TS_ENV("TS_DOORS") && !route.shut_doors.empty())   // debug: a walk with no way while doors are shut for it
+            std::printf("walk: #%d has no way with %lu doors shut for this walk\n", int(sim.id), (unsigned long)route.shut_doors.size());
         route.state = Entity::Route::Failed;   // reported on the next tick, as the game does
         return Exit::ContinueNextTick;
     }
@@ -2673,6 +2917,17 @@ Exit walk_to(Frame &f, int16_t x, int16_t y, int face, const Entity *target)
     return Exit::ContinueNextTick;
 }
 
+// How near a staircase its routine is begun from: three tiles of the part walked to, in sixteenths (take_stairs).
+constexpr int kStairsNear = 3 * 16 + 8;
+
+// Whether a staircase is not to be taken in this walk of theirs (stairs_run): shut, or, unless `used`, taken already.
+bool stairs_out(const Entity &sim, const Entity &stairs, bool used)
+{
+    const auto &r = sim.route;
+    return std::find(r.shut_stairs.begin(), r.shut_stairs.end(), int16_t(stairs.id)) != r.shut_stairs.end() ||
+           (!used && std::find(r.used_stairs.begin(), r.used_stairs.end(), int16_t(stairs.id)) != r.used_stairs.end());
+}
+
 // Which stairs to take, as the original's router goes room to room through portals, stairs among
 // them (FUN_0060e690's door trees; FreeSO's room route): of the stairs between the walker's storey
 // and `to_level`, the one the walker can walk to whose other end leads to `goal` (its tile or one
@@ -2683,7 +2938,7 @@ Exit walk_to(Frame &f, int16_t x, int16_t y, int face, const Entity *target)
 // walk ("goto nearby" on the wrong pad, then the balloon; the survey, 2026-11-06). Null: none found
 // (the caller keeps the nearest). TS_STAIRS_NEAREST=1: the nearest always, as before;
 // TS_STAIRS=1 prints the choice.
-Entity *choose_stairs(Vm &vm, const Entity &sim, int to_level, const Entity *goal, bool via)
+Entity *choose_stairs(Vm &vm, const Entity &sim, int to_level, const Entity *goal, bool via, bool used = true)
 {
     static const bool nearest_only = TS_ENV("TS_STAIRS_NEAREST") != nullptr;
     if (nearest_only || !goal || !sim.person || to_level < 1 || to_level > kLotLevels)
@@ -2699,7 +2954,7 @@ Entity *choose_stairs(Vm &vm, const Entity &sim, int to_level, const Entity *goa
         if (e.dead || e.person || !e.in_world() || e.container || !e.info || e.entry_points.size() <= 15 ||
             e.entry_points[15].action == 0 || e.group.size() < 2)
             continue;
-        bool seen = false;
+        bool seen = stairs_out(sim, e, used);
         for (const Stair &s : stairs)
             seen |= std::find(s.parts.begin(), s.parts.end(), &e) != s.parts.end();
         if (seen)
@@ -2829,11 +3084,104 @@ bool cut_off_from(Vm &vm, const Entity &sim, const Entity &goal)
     return true;
 }
 
+// The stairs' guard (Route::portals: no more than three staircases for one walking instruction, "against going
+// up and down for ever") is one run of the instruction's: over when the instruction ends, arrived or failed.
+// It was kept by the instruction's place alone (routine, instruction, depth) and never ended: the same
+// instruction run again took up the count where the last run left it, and from its fourth staircase on was
+// refused at once, for good, until another instruction of the Sim's took stairs or one of its walks went
+// through a door (their code keys the same fields). "Go Here" is one instruction: a Sim sent upstairs,
+// downstairs and upstairs again by it stood still at every "Go Here" on another storey after that (the Goths'
+// stair hall, 2026-11-26: trips 1 to 3 made, 4 to 12 not, "ends Go Here: true" a tick after it started). A lot
+// with few doors hid nothing: the player of issue 6, of v1.2.1: "Stairs are still an issue, I can't seem to go
+// up them anywhere in old town on a community lot or at home - other sims I don't control can't either. Yet in
+// downtown they go up just fine?" TS_STAIRS_GUARD_OLD=1: never ended, as before.
+static void end_stairs_guard(Frame &f)
+{
+    if (!f.caller || !f.thread || TS_ENV("TS_STAIRS_GUARD_OLD"))
+        return;
+    auto &route = f.caller->route;
+    if (route.portal_routine == f.routine && route.portal_ip == f.ip && route.portal_depth == f.thread->stack.size()) {
+        route.portal_routine = nullptr;
+        route.portals = 0;
+        route.stairs_approached = false;
+    }
+}
+
 // A target on another storey: the stairs' portal function (entry point 15,
 // as FreeSims' router pushes it) takes the Sim there; the instruction runs
 // again when it returns. The stairs that lead to `goal` (choose_stairs), else
 // a stair part on this storey whose object has a part on the target storey,
 // the nearest one. `via`: the goal is on this storey but cut off (choose_stairs).
+// The marks above for the run of the walk instruction in `f`, as the exe's room route keeps them on the portals for
+// each walker (FUN_005f7950, state 2): begun when it is another run; and if the staircase whose code ran last for it
+// returned false and the Sim is still where they were, it is out for the rest of the walk (5f7d9c-5f7dce:
+// FUN_006321d0, 1101 on it and its other end). One whose code has run is taken again only with no other left, and
+// is out then (FUN_00631980: 1001 and up the once, 1101 the next). With none left the walk fails, "no room route",
+// its feedback with it (5f7e7a, reason 2). Ours counted every staircase, gone up or not, and gave up in silence
+// after the third: one that could not be got onto (someone on the pad) was tried three times over, three times
+// "goto door", "goto nearby" and "goto door" again, before the walk failed. TS_STAIRS_SHUT_OLD=1: as before.
+bool stairs_marks_old()
+{
+    static const bool old = TS_ENV("TS_STAIRS_SHUT_OLD") != nullptr;
+    return old;
+}
+
+// The run of the walk instruction in `f` is over, and its marks with it.
+void end_stairs_run(Frame &f)
+{
+    auto &route = f.caller->route;
+    if (route.stairs_routine == f.routine && route.stairs_ip == f.ip && route.stairs_depth == f.thread->stack.size()) {
+        route.stairs_routine = nullptr;
+        route.stairs_last = 0;
+        route.used_stairs.clear();
+        route.shut_stairs.clear();
+    }
+}
+
+void stairs_run(Frame &f)
+{
+    if (stairs_marks_old())
+        return;
+    Vm &vm = f.vm();
+    auto &route = f.caller->route;
+    const size_t depth = f.thread->stack.size();
+    if (route.stairs_routine != f.routine || route.stairs_ip != f.ip || route.stairs_depth != depth) {
+        route.stairs_routine = f.routine;
+        route.stairs_ip = f.ip;
+        route.stairs_depth = depth;
+        route.stairs_last = 0;
+        route.used_stairs.clear();
+        route.shut_stairs.clear();
+    }
+    if (route.stairs_last == 0)
+        return;
+    if (f.thread->last_exit != Exit::ReturnTrue) {
+        route.shut_stairs.push_back(route.stairs_last);
+        if (const Entity *e = vm.entity(route.stairs_last))
+            for (const Entity *part : e->group)
+                if (part)
+                    route.shut_stairs.push_back(int16_t(part->id));
+        if (TS_ENV("TS_STAIRS"))   // debug
+            std::printf("stairs: #%d didn't get through #%d: out for this walk\n", int(f.caller->id), int(route.stairs_last));
+    }
+    route.stairs_last = 0;
+}
+
+// The code of `stairs` is about to be run for this walk.
+void stairs_taken(Entity &sim, const Entity &stairs)
+{
+    if (stairs_marks_old())
+        return;
+    auto &route = sim.route;
+    const bool again = std::find(route.used_stairs.begin(), route.used_stairs.end(), int16_t(stairs.id)) != route.used_stairs.end();
+    std::vector<int16_t> &marks = again ? route.shut_stairs : route.used_stairs;
+    marks.push_back(int16_t(stairs.id));
+    for (const Entity *part : stairs.group)
+        if (part)
+            marks.push_back(int16_t(part->id));
+    route.stairs_last = int16_t(stairs.id);
+}
+
 Exit take_stairs(Frame &f, int target_level, const Entity *goal = nullptr, bool via = false)
 {
     Entity &sim = *f.caller;
@@ -2845,40 +3193,107 @@ Exit take_stairs(Frame &f, int target_level, const Entity *goal = nullptr, bool 
         route.portal_ip = f.ip;
         route.portal_depth = depth;
         route.portals = 0;
+        route.stairs_approached = false;
     }
-    if (route.portals++ > 2)
+    // The stairs' portal routine holds the staircase from its first instruction ("standard multi-tile entry"
+    // marks every part in use, then its own "goto door and face thru" walks the Sim to the foot), and anyone
+    // else who wants it meanwhile waits in "portal wait": twenty idles of twenty ticks, then gives up. The exe's
+    // router goes room by room through the portals on the way (FUN_005f7950's room route; FreeSO's
+    // VMRoutingFrame the same), so a staircase's routine starts with the walker already in its room, through
+    // the last door before it. Ours ran it from wherever the walker stood: a cat in the Kats' back garden held
+    // the spiral staircase for 62 game minutes walking round to the front door (ticks 10300-12150 of the fresh
+    // House56), Waggles waited for it 54 minutes in three goes and Scout 57, and Ginia, told "Go Upstairs",
+    // stood by it and gave up ("Sim can't go upstairs", TheSimsVita-release issue 6: the video shows her
+    // waiting at the foot from 2:19 to past 2:34, and twelve minutes more the next time). So a walker in
+    // another room first walks to the staircase's room, by the doors on the way as any walk, and the routine
+    // is run from there. No way there: the routine at once, as before (its own feedback).
+    // TS_STAIRS_APPROACH_OLD=1: as before.
+    static const bool approach_old = TS_ENV("TS_STAIRS_APPROACH_OLD") != nullptr;
+    const bool approach = !approach_old && !route.stairs_approached;
+    if (!approach && route.portals++ > 2 && stairs_marks_old()) {
+        end_stairs_guard(f);   // (the instruction fails here: its run is over)
         return Exit::GotoFalse;
-    Entity *best = choose_stairs(vm, sim, target_level, goal, via);
-    if (via && !best)
+    }
+    // Something more important waits: the walk ends on it (4, interrupted) before another staircase is looked for, as
+    // state 2 asks first of all (5f7950's case 2: FUN_005f4eb0; as route_progress, the same for a main's own walk).
+    // Ours didn't ask: a Sim called away on the way to the stairs had each in turn "fail" them, its code's walks cut.
+    if (!stairs_marks_old() && sim.person && sim.thread && sim.thread->input_waiting()) {
+        static const bool cut_main = TS_ENV("TS_CUT_MAIN_WALKS") != nullptr;
+        if (!cut_main && !f.action_tree && sim.thread->attempt_push())
+            return Exit::Continue;   // (`f` may have moved: nothing of it touched)
+        route.last_failure = 4;
+        end_stairs_guard(f);
         return Exit::GotoFalse;
-    int best_d = INT32_MAX;
-    const bool chosen = best != nullptr;
-    for (auto &up : vm.entities) {
-        if (chosen)
-            break;
-        Entity &e = *up;
-        if (e.dead || e.person || !e.in_world() || e.container || e.level != sim.level || !e.info ||
-            e.entry_points.size() <= 15 || e.entry_points[15].action == 0)
+    }
+    stairs_run(f);   // (on the storey it goes to the instruction has no stairs to take, and isn't here)
+    Entity *best = nullptr;
+    for (const bool used : { false, true }) {   // one not taken yet in this walk first
+        if (best || (!used && stairs_marks_old()))
             continue;
-        // A part of this same object on the target storey. (Ours took any object of the same kind
-        // there: a door model used on both storeys counted as stairs, and Johnny of House63, going
-        // downstairs, went back and forth through the bathroom door for six game hours.)
-        bool reaches = false;
-        for (const Entity *part : e.group)
-            if (part && !part->dead && part->level == target_level && part->in_world()) {
-                reaches = true;
-                break;
+        best = choose_stairs(vm, sim, target_level, goal, via, used);
+        if (via || best)
+            continue;
+        int best_d = INT32_MAX;
+        for (auto &up : vm.entities) {
+            Entity &e = *up;
+            if (e.dead || e.person || !e.in_world() || e.container || e.level != sim.level || !e.info ||
+                e.entry_points.size() <= 15 || e.entry_points[15].action == 0 || stairs_out(sim, e, used))
+                continue;
+            // A part of this same object on the target storey. (Ours took any object of the same kind
+            // there: a door model used on both storeys counted as stairs, and Johnny of House63, going
+            // downstairs, went back and forth through the bathroom door for six game hours.)
+            bool reaches = false;
+            for (const Entity *part : e.group)
+                if (part && !part->dead && part->level == target_level && part->in_world()) {
+                    reaches = true;
+                    break;
+                }
+            if (!reaches)
+                continue;
+            const int d = std::abs(e.x16 - sim.x16) + std::abs(e.y16 - sim.y16);
+            if (d < best_d) {
+                best_d = d;
+                best = &e;
             }
-        if (!reaches)
-            continue;
-        const int d = std::abs(e.x16 - sim.x16) + std::abs(e.y16 - sim.y16);
-        if (d < best_d) {
-            best_d = d;
-            best = &e;
         }
     }
-    if (!best)
+    if (!best) {
+        end_stairs_guard(f);
         return Exit::GotoFalse;
+    }
+    if (approach) {
+        const uint16_t stairs_room = vm.room_at(best->level, best->tile_x(), best->tile_y());
+        // 2026-11-26, later: and in its room, up to it. A shop's floor or a garden is one room: at Old Town's
+        // lots (71, 74: staircases on the open floor) the routine still began from the other end of it, the
+        // staircase held 500 ticks and more by someone walking over, the others' waits past the 400 they give
+        // it (the same player, of v1.2.1: "I can't seem to go up them anywhere in old town on a community lot
+        // or at home"). The walk goes on to within three tiles of the part. TS_STAIRS_NEAR_OLD=1: the room alone.
+        const bool in_room = stairs_room == 0 || stairs_room == vm.room_at(sim.level, sim.tile_x(), sim.tile_y());
+        const bool near = TS_ENV("TS_STAIRS_NEAR_OLD")
+                              ? stairs_room == 0 || in_room
+                              : std::max(std::abs(sim.x16 - (best->tile_x() * 16 + 8)), std::abs(sim.y16 - (best->tile_y() * 16 + 8))) <=
+                                    kStairsNear;
+        if (in_room && near) {
+            route.stairs_approached = true;   // by it already
+            route.portals++;
+        } else {
+            const Exit walking = walk_to(f, int16_t(best->tile_x() * 16 + 8), int16_t(best->tile_y() * 16 + 8), -1, best);
+            // (`f` may have moved, a routine pushed first: getting up from a seat, asking someone to move. The
+            // instruction runs again after it, and comes back here.)
+            if (route.state == Entity::Route::Walking || route.state == Entity::Route::Failed) {
+                route.to_stairs = true;
+                route.stairs_room = stairs_room;
+                route.stairs_approached = true;
+                if (TS_ENV("TS_STAIRS"))   // debug
+                    std::printf("stairs: #%d walks to #%d's room %u first (from room %u)%s\n", int(sim.id), int(best->id),
+                                unsigned(stairs_room), unsigned(vm.room_at(sim.level, sim.tile_x(), sim.tile_y())),
+                                route.state == Entity::Route::Failed ? ": no way" : "");
+            } else if (TS_ENV("TS_STAIRS")) {   // debug
+                std::printf("stairs: #%d's walk to #%d not begun (state %d)\n", int(sim.id), int(best->id), int(route.state));
+            }
+            return walking;
+        }
+    }
     CodeOwner owner;
     const Routine *r = vm.routine(best->code, best->entry_points[15].action, &owner);
     if (!r)
@@ -2892,6 +3307,7 @@ Exit take_stairs(Frame &f, int target_level, const Entity *goal = nullptr, bool 
     portal.action_tree = f.action_tree;
     portal.resume_caller = true;
     portal.args.assign(std::max<size_t>(r->args, 4), 0);
+    stairs_taken(sim, *best);
     f.thread->push(std::move(portal));   // `f` may move: don't touch it after this
     return Exit::Continue;
 }
@@ -2913,15 +3329,18 @@ bool take_ladder(Frame &f, Exit &result)
         route.portal_depth = depth;
         route.portals = 0;
     }
-    if (route.portals++ > 2)
+    if (route.portals++ > 2 && stairs_marks_old()) {
+        end_stairs_guard(f);   // (the walk fails on this: its run is over; a swimmer's next walk may use the ladder)
         return false;
+    }
+    stairs_run(f);   // (out of the water the walk has no ladder to take)
     Entity *best = nullptr;
     int best_d = INT32_MAX;
     for (auto &up : vm.entities) {
         Entity &e = *up;
         if (e.dead || e.person || !e.in_world() || e.container || e.level != sim.level || !e.info ||
             e.info->objd.get(Objd::ObjectType) != 8 || e.entry_points.size() <= 15 || e.entry_points[15].action == 0 ||
-            e.attribute(1) != 0 || e.group.empty())
+            e.attribute(1) != 0 || e.group.empty() || stairs_out(sim, e, true))
             continue;
         // (A diving board has the same two, but its portal only goes in: a ladder has its approach too.)
         bool reaches_land = false, is_ladder = false;
@@ -2954,6 +3373,7 @@ bool take_ladder(Frame &f, Exit &result)
     portal.action_tree = f.action_tree;
     portal.resume_caller = true;
     portal.args.assign(std::max<size_t>(r->args, 4), 0);
+    stairs_taken(sim, *best);
     f.thread->push(std::move(portal));   // `f` may move: don't touch it after this
     result = Exit::Continue;
     return true;
@@ -2978,11 +3398,25 @@ Entity *door_ahead(Vm &vm, const Entity &sim)
     // part it runs on (part 1's attribute 1, "test reverse orientation"): the part on the Sim's
     // side, in the room they're in, as FreeSO's router picks its room portals. (Ours took the
     // first found: from one side, the door sent the Sim back where they came from.)
+    // Not a staircase's part: it has a portal routine too, and its foot beside a wall the walker steps across was
+    // taken for the door there. Its routine, run as a door's from inside the walk its own routine was making to
+    // it, found the staircase in use (by this same walker) and waited for it: Brad Burb at the foot of his
+    // stairs, ticks 9619-10060 of the fresh House63, twenty idles before he climbed, the staircase held all
+    // that time. TS_DOOR_STAIRS_OLD=1: as before.
+    static const bool stairs_old = TS_ENV("TS_DOOR_STAIRS_OLD") != nullptr;
+    auto staircase = [&](const Entity &e) {
+        if (stairs_old)
+            return false;
+        for (const Entity *part : e.group)
+            if (part && !part->dead && part->in_world() && part->level != e.level)
+                return true;
+        return false;
+    };
     Entity *far_part = nullptr;
     for (auto &up : vm.entities) {
         Entity &e = *up;
         if (e.dead || e.person || !e.in_world() || e.container || e.level != sim.level ||
-            e.entry_points.size() <= 15 || e.entry_points[15].action == 0)
+            e.entry_points.size() <= 15 || e.entry_points[15].action == 0 || staircase(e))
             continue;
         if (e.tile_x() == cx && e.tile_y() == cy)
             return &e;
@@ -3139,23 +3573,35 @@ void plan_again(Vm &vm, Entity &sim)
 // Asking `blocker` to step out of the way (the original's FUN_005f3830): a Destination made
 // where they stand, its spot one to five tiles off to either side of the walker's way, and its
 // "Move out of way" (interaction 3) queued on them at the walker's priority. Not if they're
-// asking someone themselves, or already have one of these.
+// asking someone themselves, or already have one of these (in their queue, running or waiting: FUN_005f3340. Ours
+// looked for a Destination made for them, and one is there 120 ticks after its order is done with or refused
+// (its "main"): nobody could ask them again meanwhile). Where neither side can be got to, straight on as well, as far off as five
+// tiles (5f3c38-5f3c94: the plan tried, the walker's own way added, the best distance 80).
 // `asked_already`: someone's request that they move is still with them (the walk waits for
 // it as if it were its own).
 // `all_round` (the snap's: FUN_005f3640): any of the four sides instead, the walker having no way.
-bool ask_to_move(Vm &vm, Entity &sim, Entity &blocker, bool *asked_already, bool all_round)
+// `walk`: the walk instruction that asks, whose end withdraws it (not the snap's, which keeps none).
+bool ask_to_move(Vm &vm, Entity &sim, Entity &blocker, bool *asked_already, bool all_round, const Frame *walk)
 {
     constexpr uint32_t kDestinationGuid = 0x7C4;
     if (asked_already)
         *asked_already = false;
-    if (!blocker.thread || blocker.route.block_stage == 2)
+    if (!blocker.thread || blocker.route.block_stage == 2 || (!all_round && asking(blocker)))
         return false;
-    for (const auto &e : vm.entities)
-        if (!e->dead && e->slot_override && e->data[VarTargetId] == int16_t(blocker.id)) {
-            if (asked_already)
-                *asked_already = true;
-            return false;
-        }
+    bool has_one = false;
+    if (ask_rules_old()) {
+        for (const auto &e : vm.entities)
+            has_one = has_one || (!e->dead && e->slot_override && e->data[VarTargetId] == int16_t(blocker.id));
+    } else {
+        for (const QueuedAction &q : blocker.thread->queue)
+            if (const Entity *o = q.interaction == 3 ? vm.entity(q.callee) : nullptr)
+                has_one = has_one || (o->info && o->info->guid == kDestinationGuid);
+    }
+    if (has_one) {
+        if (asked_already)
+            *asked_already = true;
+        return false;
+    }
     const ObjectInfo *info = vm.content.object(kDestinationGuid);
     if (!info)
         return false;
@@ -3178,6 +3624,15 @@ bool ask_to_move(Vm &vm, Entity &sim, Entity &blocker, bool *asked_already, bool
     slot->resolution = 8;
     slot->facing = -3;
     slot->standing = 1;
+    if (!ask_rules_old() && !all_round) {
+        int16_t x = 0, y = 0;
+        int face = 0;
+        std::vector<std::pair<int16_t, int16_t>> way;
+        if (!slot_spot_scored(*dest, blocker, *slot, x, y, face, nullptr, vm, nullptr) || !find_path(vm, blocker, x, y, way, dest)) {
+            slot->flags |= 1u << d;
+            slot->optimal_proximity = 80;
+        }
+    }
     dest->slot_override = slot;
     QueuedAction a;
     if (!dest->action(vm, 3, int16_t(dest->id), a)) {
@@ -3190,7 +3645,16 @@ bool ask_to_move(Vm &vm, Entity &sim, Entity &blocker, bool *asked_already, bool
     a.must_run = true;
     if (TS_ENV("TS_QUEUE_WHY"))   // debug
         std::printf("walk: #%d asks #%d to move out of the way (#%d)\n", int(sim.id), int(blocker.id), int(dest->id));
+    const uint16_t order = blocker.thread->next_uid;
     blocker.thread->enqueue(std::move(a));
+    sim.route.move_done = false;
+    if (walk) {
+        sim.route.move_asked = int16_t(blocker.id);
+        sim.route.move_order = order;
+        sim.route.move_routine = walk->routine;
+        sim.route.move_ip = walk->ip;
+        sim.route.move_depth = walk->thread->stack.size();
+    }
     return true;
 }
 
@@ -3236,7 +3700,7 @@ Exit walk_blocked(Frame &f)
         Entity *asked = vm.entity(route.asked);
         const bool still = asked && !asked->dead && route.blocked_by &&
                            vm.person_in_the_way(sim, float(route.path[route.next].first), float(route.path[route.next].second));
-        if (vm.ticks - route.ask_start < 100 && (still || vm.ticks - route.ask_start < 8)) {
+        if (!route.move_done && vm.ticks - route.ask_start < 100 && (still || vm.ticks - route.ask_start < 8)) {
             if (route.waited_at == vm.ticks)   // (once a tick: see wait_for_spot)
                 return Exit::ContinueNextTick;
             route.waited_at = vm.ticks;
@@ -3278,7 +3742,12 @@ Exit walk_blocked(Frame &f)
     }
     Entity *blocker = vm.entity(route.blocked_by);
     bool asked_already = false;
-    if (route.block_stage == 1 && blocker && sim.person_data[0] == 0 && ask_to_move(vm, sim, *blocker, &asked_already)) {
+    if (route.block_stage == 1 && blocker && sim.person_data[0] == 0 && ask_to_move(vm, sim, *blocker, &asked_already, false, &f)) {
+        if (!waits_for_others(vm, sim)) {
+            route.block_stage = 3;
+            plan_again(vm, sim);
+            return Exit::ContinueNextTick;
+        }
         route.block_stage = 2;
         route.asked = int16_t(blocker->id);
         route.ask_start = vm.ticks;
@@ -3297,7 +3766,8 @@ Exit walk_blocked(Frame &f)
     static const bool wait_walker_old = TS_ENV("TS_WAIT_WALKER_OLD") != nullptr;
     const bool passing = !wait_walker_old && blocker && blocker->route.state == Entity::Route::Walking;
     if (route.block_stage == 1 && blocker && blocker->person && (sim.person_data[0] == 0 || passing) &&
-        (asked_already || passing || blocker->route.block_stage == 2 || blocker->route.opening_asked != 0)) {
+        (passing || ((asked_already || blocker->route.block_stage == 2 || blocker->route.opening_asked != 0) &&
+                     waits_for_others(vm, sim)))) {
         route.block_stage = 2;
         route.asked = int16_t(blocker->id);
         route.ask_start = vm.ticks;
@@ -3341,6 +3811,30 @@ Exit route_progress(Frame &f, bool &started)
               route.depth == f.thread->stack.size();
     if (!started)
         return Exit::Continue;
+    if (route.to_stairs) {
+        // The walk to a staircase's room (take_stairs): there, or ended any other way, the instruction goes on
+        // as if no walk had been started, and takes the stairs.
+        Entity &sim = *f.caller;
+        const bool walking = route.state == Entity::Route::Walking;
+        // (in the staircase's room, and within three tiles of the part walked to: the walk's target. The path's
+        // own last point may be a door on the way.)
+        const bool in_room = route.stairs_room == 0 || f.vm().room_at(sim.level, sim.tile_x(), sim.tile_y()) == route.stairs_room;
+        const Entity *part = f.vm().entity(route.target_id);
+        const bool near = TS_ENV("TS_STAIRS_NEAR_OLD") || !part ||
+                          std::max(std::abs(sim.x16 - (part->tile_x() * 16 + 8)), std::abs(sim.y16 - (part->tile_y() * 16 + 8))) <= kStairsNear;
+        if (TS_ENV("TS_STAIRS") && (!walking || (in_room && near)))   // debug
+            std::printf("stairs: #%d's walk to the staircase ends at (%.1f, %.1f): %s\n", int(sim.id), sim.x16 / 16.0, sim.y16 / 16.0,
+                        !walking ? (route.state == Entity::Route::Failed ? "failed" : "over") : "by it");
+        if (!walking || (in_room && near)) {
+            route.to_stairs = false;
+            route.state = Entity::Route::Idle;
+            route.path.clear();
+            if (walking)
+                play_standing(f.vm(), sim);
+            started = false;
+            return Exit::Continue;
+        }
+    }
     if (route.state == Entity::Route::Walking) {
         // Something more important was queued (the interaction is cancelled): the walk
         // stops, a failed route the interaction ends on (FreeSO VMRoutingFrame, unless
@@ -3364,6 +3858,7 @@ Exit route_progress(Frame &f, bool &started)
                 return Exit::Continue;   // (`f` may have moved: nothing of it touched)
             }
             route.last_failure = 4;   // interrupted
+            end_stairs_guard(f);
             return Exit::GotoFalse;
         }
         // Another Sim in the way of the next step.
@@ -3382,6 +3877,8 @@ Exit route_progress(Frame &f, bool &started)
     const bool ok = route.state == Entity::Route::Arrived;
     route.state = Entity::Route::Idle;
     route.last_failure = ok ? 0 : 3;   // no path
+    if (ok)   // (failed: the caller may yet go round by the stairs, the count kept; route_failed ends it)
+        end_stairs_guard(f);
     return truth(ok);
 }
 
@@ -3418,6 +3915,7 @@ std::vector<const SlotItem *> routing_slots(Vm &vm, Entity &obj, bool global)
 Exit route_failed(Frame &f, int code, const Entity *blocker, bool failure_trees)
 {
     Entity &sim = *f.caller;
+    end_stairs_guard(f);   // (the instruction's run is over)
     if (sim.person && sim.person_data.size() > 62)
         sim.person_data[62] = int16_t(code);
     if (TS_ENV("TS_QUEUE_WHY"))   // debug
@@ -3461,6 +3959,8 @@ Exit route_failed(Frame &f, int code, const Entity *blocker, bool failure_trees)
 Exit wait_for_spot(Frame &f, Entity &in_way, bool failure_trees)
 {
     constexpr uint16_t kRouteWaiting = 8276, kAskToMove = 8302;
+    if (Exit out; held_walk_gives_way(f, out))   // (the queue first, at every pass: see there)
+        return out;
     Entity &sim = *f.caller;
     Vm &vm = f.vm();
     auto &route = sim.route;
@@ -3468,7 +3968,14 @@ Exit wait_for_spot(Frame &f, Entity &in_way, bool failure_trees)
     const bool mutual = in_way.route.spot_asked == int16_t(sim.id);
     if (fresh && !mutual && sim.person_data[0] == 0) {
         bool asked_already = false;
-        if (ask_to_move(vm, sim, in_way, &asked_already)) {
+        if (ask_to_move(vm, sim, in_way, &asked_already, false, &f)) {
+            // (With no waiting script it fails here and now, and takes the request back with it: in the exe all of it
+            // within the tick. Left until the feedback is over, the one asked had begun to move, and was stopped.)
+            if (!waits_for_others(vm, sim)) {
+                route.spot_asked = 0;
+                withdraw_ask(vm, sim);
+                return route_failed(f, 13, &in_way, failure_trees);
+            }
             if (TS_ENV("TS_QUEUE_WHY"))   // debug
                 std::printf("walk: #%d waits for #%d to leave its spot\n", int(sim.id), int(in_way.id));
             route.spot_asked = int16_t(in_way.id);
@@ -3480,7 +3987,7 @@ Exit wait_for_spot(Frame &f, Entity &in_way, bool failure_trees)
         // mark, and the next look failed at once instead of waiting; Bella at the bathroom door
         // with the maid passing through it, "confused", 2026-10-30), or by another Sim: the wait
         // goes on from that request, the usual hundred ticks from the last ask of ours.
-        if (asked_already) {
+        if (asked_already && waits_for_others(vm, sim)) {
             if (route.spot_asked == 0 || vm.ticks - route.spot_ask_start >= 100)
                 route.spot_ask_start = vm.ticks;
             route.spot_asked = int16_t(in_way.id);
@@ -3490,7 +3997,7 @@ Exit wait_for_spot(Frame &f, Entity &in_way, bool failure_trees)
                             in_way.x16 / 16.0, in_way.y16 / 16.0);
         }
     }
-    if (!fresh && vm.ticks - route.spot_ask_start < 100) {
+    if (!fresh && vm.ticks - route.spot_ask_start < 100 && !route.move_done && waits_for_others(vm, sim)) {
         if (TS_ENV("TS_QUEUE_WHY") && vm.ticks % 50 == 0)   // debug
             std::printf("walk: #%d still waiting for #%d (at %.1f, %.1f) to leave its spot\n", int(sim.id), int(in_way.id),
                         in_way.x16 / 16.0, in_way.y16 / 16.0);
@@ -3551,6 +4058,8 @@ Exit goto_routing_slot_walk(Frame &f, const uint8_t *op)
                     const Exit e = take_stairs(f, f.caller->level, goal, true);   // (`f` may move: returned at once)
                     if (e != Exit::GotoFalse)
                         return e;
+                    if (rt.last_failure == 4)
+                        return route_failed(f, 4, nullptr, failure_trees);
                     rt.last_failure = why;
                 }
             }
@@ -3588,8 +4097,12 @@ Exit goto_routing_slot_walk(Frame &f, const uint8_t *op)
     }
     if (index < 0 || size_t(index) >= routing.size())
         return Exit::GotoFalse;
-    if (obj->level != f.caller->level)
-        return take_stairs(f, obj->level, obj);
+    if (obj->level != f.caller->level) {
+        const Exit e = take_stairs(f, obj->level, obj);   // (`f` may move, but for a failure)
+        if (e != Exit::GotoFalse || stairs_marks_old())
+            return e;
+        return route_failed(f, f.caller->route.last_failure == 4 ? 4 : 2, nullptr, failure_trees);   // no room route
+    }
     Entity &sim = *f.caller;
     auto &route = sim.route;
     const size_t depth = f.thread->stack.size();
@@ -3726,6 +4239,8 @@ Exit goto_relative_walk(Frame &f, const uint8_t *op)
                     const Exit e = take_stairs(f, f.caller->level, goal, true);   // (`f` may move: returned at once)
                     if (e != Exit::GotoFalse)
                         return e;
+                    if (rt.last_failure == 4)
+                        return route_failed(f, 4, nullptr, failure_trees);
                     rt.last_failure = why;
                 }
             }
@@ -3736,8 +4251,12 @@ Exit goto_relative_walk(Frame &f, const uint8_t *op)
     Entity *obj = f.stack_object();
     if (!obj || !obj->in_world() || !f.caller->in_world())
         return Exit::GotoFalse;
-    if (obj->level != f.caller->level)
-        return take_stairs(f, obj->level, obj);
+    if (obj->level != f.caller->level) {
+        const Exit e = take_stairs(f, obj->level, obj);   // (`f` may move, but for a failure)
+        if (e != Exit::GotoFalse || stairs_marks_old())
+            return e;
+        return route_failed(f, f.caller->route.last_failure == 4 ? 4 : 2, nullptr, failure_trees);   // no room route
+    }
     const int location = int8_t(op[2]), direction = int8_t(op[3]);
     SlotItem slot;
     slot.type = 3;
@@ -4304,7 +4823,15 @@ std::vector<std::pair<int16_t, std::string>> pet_choices(Vm &vm, const Entity *p
     constexpr uint32_t kDogPen = 0x3d3e7889, kCatPen = 0x6350e96f;
     bool dog = true;
     if (pen && pen->info) {
-        if (pen->info->guid == kCatPen)
+        // The stack object at the chooser is not the pen but the animal shown in it (DisplayFloorPetPen 4113:
+        // "local 9 := so slot 0", "so id 0 := local 9", then the dialog), a "Pick Me" in English (US): neither
+        // pen's GUID and no "Cat" in its name, so every chooser was the dogs', and the cat pen's showed dogs for
+        // the cat that was then made (a player of v1.2.1: "I adopted a cat and the pictures were all dogs lol but
+        // it still ended up being a cat"). Its kind first, as the exe's preview reads it off the animal previewed
+        // (person data 65's dog and cat bits, FUN_004fac90). TS_PET_PICKER_OLD=1: by the pen and the name alone.
+        if (const char kind = TS_ENV("TS_PET_PICKER_OLD") ? char(0) : vm.pet_kind(*pen))
+            dog = kind == 'd';
+        else if (pen->info->guid == kCatPen)
             dog = false;
         else if (pen->info->guid != kDogPen)
             dog = (text_language() == 1 ? pen->info->name : pen->info->label).find("Cat") == std::string::npos;   // (the label: English whatever the language shown)
@@ -4382,8 +4909,12 @@ std::vector<std::pair<int16_t, std::string>> travel_lots(Vm &vm, int type)
     case 11: range(81, 89); break;
     case 13: range(90, 99); break;
     default:   // the neighbourhood's community lots
+        // (The neighbourhood's own: its map shows no other area's. LotZoning lists Magic Town's 93-98 as community
+        // too, and the Old Town shuttle offered "A Spooktacular Spot", a lot its map can't show and the shuttle's
+        // answers went to when one was picked by number: 2026-11-24. TS_SHUTTLE_LOTS_OLD=1: every community lot.)
         for (const auto &[h, zone] : vm.hood->zoning)
-            if (zone == 1 && vm.hood->houses.count(h) && h != vm.house)
+            if (zone == 1 && vm.hood->houses.count(h) && h != vm.house &&
+                (!((h >= 21 && h <= 49) || (h >= 81 && h <= 99)) || TS_ENV("TS_SHUTTLE_LOTS_OLD")))
                 out.emplace_back(int16_t(h), vm.hood->lot_names.count(h) ? vm.hood->lot_names[h] : "Lot " + std::to_string(h));
         break;
     }
@@ -5115,7 +5646,14 @@ bool start_trip(Vm &vm, Entity &traveller, int target, bool whole_family, int ad
     // instead (its "Interaction - Go To Community": temp 3 := the plugin's attribute 8, set for
     // Old Town's shuttle, whose box says to bring the whole family — the original takes all
     // three Goths, 2026-10-31). The debug trip takes the one Sim.
-    tr.transit = vacation ? 1 : global(34) ? global(34) : whole_family ? 1 : 0;
+    // 2026-11-26: by temp 3 alone, as the exe (FUN_005f5fb0's fourth argument: 0 the Sim and their date, 1 the
+    // family). Global 34 is the game code's own note of how they came (Makin' Magic: 1 by cab, 0 by a hole, and
+    // both set temp 3 to match), and the lot files leave anything in it (9175 at the Goths', 1 on most community
+    // lots): read here first, a Sim sent alone from such a lot took the family, and one going home from a
+    // community lot left their date. TS_TRIP_WHO_OLD=1: global 34 first, as before.
+    tr.transit = vacation ? 1 : TS_ENV("TS_TRIP_WHO_OLD") && global(34) ? global(34) : whole_family ? 1 : 0;
+    std::printf("trip: #%d to lot %d from lot %d, %s (temp 3 %d, global 34 %d)\n", int(traveller.id), target, house,
+                tr.transit >= 1 ? "the family" : "alone", int(whole_family), int(global(34)));
     tr.from_house = house;
     tr.to_house = target == -1 ? (fam ? fam->house : 0) : target;
     // Each traveller's needs and the time they left, for the lot they arrive on.
@@ -6433,8 +6971,21 @@ static void walk_footprint(Frame &f)
     if (f.caller && f.caller->person && f.caller->person_data.size() > 73)
         f.caller->person_data[73] = f.caller->person_data[72];
 }
-Exit goto_routing_slot(Frame &f, const uint8_t *op) { walk_footprint(f); return route_result(f, goto_routing_slot_walk(f, op)); }
-Exit goto_relative(Frame &f, const uint8_t *op) { walk_footprint(f); return route_result(f, goto_relative_walk(f, op)); }
+static Exit walk_instruction(Frame &f, const uint8_t *op, Exit (*walk)(Frame &, const uint8_t *))
+{
+    walk_footprint(f);
+    Vm &vm = f.vm();
+    Entity &sim = *f.caller;
+    const bool is_check = f.thread->is_check;
+    const Exit e = route_result(f, walk(f, op));   // (`f` may move)
+    if (!is_check && sim.person && (e == Exit::GotoTrue || e == Exit::GotoFalse)) {
+        end_stairs_run(f);
+        walk_over(vm, sim);
+    }
+    return e;
+}
+Exit goto_routing_slot(Frame &f, const uint8_t *op) { return walk_instruction(f, op, goto_routing_slot_walk); }
+Exit goto_relative(Frame &f, const uint8_t *op) { return walk_instruction(f, op, goto_relative_walk); }
 
 void register_more_primitives(Vm &vm)
 {

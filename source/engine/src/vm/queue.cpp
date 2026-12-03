@@ -27,15 +27,20 @@ namespace {
 
 // How many queue items are running (protected from reordering), minus one:
 // one per interaction started on the stack.
-int active_index(const Thread &t)
+int active_index_of(const std::vector<Frame> &stack)
 {
     int running = 0;
-    for (size_t i = 0; i < t.stack.size(); i++) {
-        const Frame &f = t.stack[i];
-        if (f.action_tree && (i == 0 || !t.stack[i - 1].action_tree || f.discard_result))
+    for (size_t i = 0; i < stack.size(); i++) {
+        const Frame &f = stack[i];
+        if (f.action_tree && (i == 0 || !stack[i - 1].action_tree || f.discard_result))
             running++;
     }
     return running - 1;
+}
+
+int active_index(const Thread &t)
+{
+    return active_index_of(t.stack);
 }
 
 } // namespace
@@ -72,6 +77,13 @@ Frame frame_for(Vm &vm, Entity &caller, const QueuedAction &a, const Routine *ro
 void Thread::enqueue(QueuedAction a)
 {
     a.uid = next_uid++;
+    if (a.head && TS_ENV("TS_QUEUE_WHY"))   // debug: a head continuation as it comes in
+        std::printf("queue: tick %u #%d head continuation \"%s\" comes in: flags %x, in a check %d, queue %d, stack %d (%s), kept aside %d (%s)\n",
+                    unsigned(vm_.ticks), int(entity_.id), a.name.c_str(), unsigned(a.flags), int(is_check), int(queue.size()), int(stack.size()),
+                    !stack.empty() && stack[0].routine ? stack[0].routine->name.c_str() : "-", int(aside_stacks.size()),
+                    !aside_stacks.empty() && !aside_stacks.back()->empty() && aside_stacks.back()->back().routine
+                        ? aside_stacks.back()->back().routine->name.c_str()
+                        : "-");
     if (!is_check && (a.flags & TtabRunImmediately)) {
         // Run on the next tick, ahead of everything (see run_immediately).
         a.ordered_priority = a.priority;
@@ -80,10 +92,29 @@ void Thread::enqueue(QueuedAction a)
         queue.push_back(std::move(a));
         return;
     }
-    const int active = active_index(*this);
+    // Pushed from inside a run made apart from the stack (run_now: a check, or a tree run "in my stack", which is
+    // how a bar's menu entry pushes the order itself: "Interaction - Order Drink - Beer" runs the controller's tree
+    // of that name that way): what is running is on the stack kept aside, not on the spare one this run is on.
+    // Ours counted the spare one, so nothing of the Sim's own counted as running, and took such a run for a check:
+    //  - the order, a head continuation, went in by its priority instead of first. Behind a waiting order of the
+    //    player's, that order was then cut on its first tick, a head continuation being input to whatever runs
+    //    before it (FUN_005f4eb0): a "Check In" so cut left the desk's clerk waiting on it for good (the desk
+    //    softlock, the test handheld, 2026-11-30);
+    //  - or it went in AHEAD of the entry of what the Sim was doing (a free-will "Play", lower than the order):
+    //    when that ended, the first entry was taken for its own and removed, which was the drink, and the old
+    //    entry, left behind, ran again. No drink, no money, no message (the bars, the same day);
+    //  - and a push of a higher priority could drop a running entry as if it were a waiting one.
+    // The exe has one queue of waiting entries and puts a head continuation at its front wherever the push is
+    // made from (FUN_005f01f0, sims.c 386150-386225). TS_PUSH_IN_RUN_OLD=1: the spare stack's count, as before.
+    static const bool push_in_run_old = TS_ENV("TS_PUSH_IN_RUN_OLD") != nullptr;
+    const bool apart = !push_in_run_old && !aside_stacks.empty();
+    const int active = apart ? active_index_of(*aside_stacks.front()) : active_index(*this);
     // A head continuation (Push Interaction flag 4) goes first among the waiting, whatever its
     // priority (the original's FUN_005f1f90).
-    if (a.head && !is_check) {
+    if (a.head && (!is_check || apart)) {
+        if (TS_ENV("TS_QUEUE_WHY"))   // debug
+            std::printf("queue: tick %u #%d head continuation \"%s\" goes in at %d of %d\n", unsigned(vm_.ticks), int(entity_.id),
+                        a.name.c_str(), active + 1, int(queue.size()));
         queue.insert(queue.begin() + (active + 1), std::move(a));
         return;
     }
@@ -144,6 +175,12 @@ bool Thread::input_waiting() const
     return false;
 }
 
+const QueuedAction *Thread::running() const
+{
+    const int active = active_index(*this);
+    return active >= 0 && size_t(active) < queue.size() ? &queue[size_t(active)] : nullptr;
+}
+
 void Thread::cancel(uint16_t uid)
 {
     auto it = std::find_if(queue.begin(), queue.end(), [&](const QueuedAction &q) { return q.uid == uid; });
@@ -201,8 +238,20 @@ bool Thread::check(const QueuedAction &a, std::map<int, int16_t> *ads, const Tta
     static const bool visitor_push_old = TS_ENV("TS_VISITOR_PUSH_OLD") != nullptr || TS_ENV("TS_VISITOR_OLD");
     if (!visitor_push_old && entity_.person && a.interaction >= 0 && vm_.visitor_refused(entity_, a.flags, vm_.entity(a.callee)))
         return false;
+    // Which pet it is as the exe tells it there: person data 65's bits (2 a dog, 4 a cat; +0x612), not the
+    // skeleton. (2026-11-27, for Burnie and Bella at the Goths' stair top; it was thought then that a dragon's
+    // 65 is 0, a person's, as ours left it. Its body says "catmale": it is 4 (body_person_data), and a cat's
+    // kind is refused "Move out of way", whose flags allow dogs and not cats, here as in the exe. What held the
+    // two there was how ours asked and waited: ask_to_move, primitives_world.cpp.)
+    // TS_PET_START_OLD=1: by the skeleton, as before.
+    static const bool pet_start_old = TS_ENV("TS_PET_START_OLD") != nullptr;
+    const char start_pet = pet_start_old ? vm_.pet_kind(entity_)
+                           : !entity_.person || entity_.person_data.size() <= 65 ? char(0)
+                           : (entity_.person_data[65] & 2)                       ? 'd'
+                           : (entity_.person_data[65] & 4)                       ? 'c'
+                                                                                 : char(0);
     if (entity_.person && a.interaction >= 0 && !TS_ENV("TS_PETS_TAKE_PUSHES"))
-        if (const char pet = vm_.pet_kind(entity_)) {
+        if (const char pet = start_pet) {
             const uint32_t want = pet == 'c' ? TtabAllowCats : TtabAllowDogs;
             if (!(a.flags & want))
                 return false;
@@ -511,6 +560,18 @@ bool Entity::action(Vm &vm, int number, int16_t stack, QueuedAction &out)
     out.args = std::move(args);
     out.action = vm.routine(code, found->action);
     out.check = found->test ? vm.routine(code, found->test) : nullptr;
+    // A test named that isn't there: the entry isn't offered, as the exe (FUN_0060b110 passes only a test id of
+    // 0; else FUN_0062dd80 returns 0 when FUN_005ae470 finds no tree). Ours took it for "no test": always
+    // offered. The shop clerks (24 files: Downtown's, Studio Town's, Vacation's) have no tree table of their own
+    // and take SalesClerkGlobals' 129, a stale copy of the people's socials: its entry 7 is action 8204, test
+    // 8205, "Entertain.../Joke" by name, and in the clerks' code 8204 is "Initialize - Female" (init NPC: person
+    // data 2 to 7 := 1000, 65 := 1) and 8205 nothing. A Sim told to joke with a clerk ran the clerk's own start
+    // on themselves, and kept it home in their record (a player of v1.2.1: "I went to downtown with one of my sim
+    // and theyre personality trait became maxed out and now they have a girl voice!"; found by a helper,
+    // 2026-11-26, reproduced with Mortimer and Clerk Larry on lot 25). Gift_Gnome's entry 1 the same (4098,
+    // test 4106 missing). TS_MISSING_TEST_OLD=1: offered, as before.
+    if (found->test && !out.check && !TS_ENV("TS_MISSING_TEST_OLD"))
+        return false;
     out.owner = code;
     out.callee = int16_t(id);
     out.stack_id = stack;
@@ -657,8 +718,16 @@ bool Vm::allowed(const Entity &sim, const TtabInteraction &ia, bool autonomy, co
 {
     if ((ia.flags & TtabDebug) && !(debug_menu && !autonomy))
         return false;
-    // Pets only what's marked for their kind; people whatever the pet bits (FreeSO VMThread).
-    const char pet = pet_kind(sim);
+    // Pets only what's marked for their kind; people whatever the pet bits (FreeSO VMThread). Which pet, as the
+    // exe's filter tells it (FUN_0060a8e0: person data 65 bit 1 a dog, bit 2 a cat, +0x612), as the start check
+    // above; by the skeleton before. (The dragons are cats to it either way: their 65 is 4, body_person_data.)
+    // TS_PET_ALLOWED_OLD=1: by the skeleton, as before.
+    static const bool pet_allowed_old = TS_ENV("TS_PET_ALLOWED_OLD") != nullptr;
+    const char pet = pet_allowed_old ? pet_kind(sim)
+                     : sim.person_data.size() <= 65 ? char(0)
+                     : (sim.person_data[65] & 2)    ? 'd'
+                     : (sim.person_data[65] & 4)    ? 'c'
+                                                    : char(0);
     if (pet) {
         if (!(ia.flags & (TtabAllowCats | TtabAllowDogs)))
             return false;
@@ -781,8 +850,19 @@ bool Vm::queue_interaction(Entity &sim, Entity &obj, int number, int16_t param)
     return true;
 }
 
+thread_local bool t_game_thread = false;
+
 Entity *Vm::selected()
 {
+    static const bool guard_old = TS_ENV("TS_SELECTED_GUARD_OLD") != nullptr;
+    if (!guard_old && !t_game_thread && ticks_under_way.load(std::memory_order_relaxed)) {
+        const unsigned asked = ++selected_off_thread;
+        if (asked <= 5 || asked % 1000 == 0)
+            std::printf("selected: asked off the game's thread while its ticks run (%u time(s)): answered nobody; a caller to find\n", asked);
+        if (TS_ENV("TS_SELECTED_GUARD_ABORT"))   // debug: stop there, for a dump that names the caller
+            std::abort();
+        return nullptr;
+    }
     if (Entity *e = entity(selected_id)) {
         if (e->person && on_lot(*e)) {
             chosen_away = -1;   // home again: as any other

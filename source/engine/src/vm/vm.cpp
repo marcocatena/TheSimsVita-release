@@ -314,8 +314,18 @@ void Thread::tick()
     }
     if (in_interaction() && (queue.empty() || !vm_.entity(queue[0].callee))) {
         // What we were doing is gone: drop the interaction, back to main.
-        while (!stack.empty() && stack.back().action_tree)
+        bool portal_cut = false;   // a staircase's or a door's routine among what is dropped
+        while (!stack.empty() && stack.back().action_tree) {
+            portal_cut = portal_cut || (stack.back().callee && stack.back().callee != &entity_ && !stack.back().callee->person);
             stack.pop_back();
+        }
+        // ... and with it the staircase's own routine, when the Sim was on the stairs: its last step ("standard
+        // multi-tile exit") never ran, and the staircase stayed marked in use with nobody on it. This is how a
+        // staircase was left in use for good (found by a helper's run, 2026-11-27: Bella sent upstairs by "Go
+        // Here", its marker gone while she climbed; so with anything sold, eaten, burnt or cleared away while
+        // the Sim sent to it is on the stairs). Freed here and now, not at the guard's next look.
+        if (portal_cut)
+            vm_.free_unused_portals("an interaction dropped on the stairs");
         if (!queue.empty())
             queue.erase(queue.begin());
         entity_.set_flag(FlagInteractionCanceled, false);
@@ -586,6 +596,8 @@ Vm::Vm(Content &c, Lot &l, Neighborhood *h, int house_number, CharacterLibrary *
         own_characters_ = std::make_unique<CharacterLibrary>(content);
         characters = own_characters_.get();
     }
+    if (hood)   // a record for every installed kind of person that has none, as the exe at every house load
+        add_kind_records(content, *hood);
     if (hood)   // the clothes bought (the neighbourhood save keeps each neighbour's bodystring as changed)
         for (const Neighbor &n : hood->neighbors)
             if (!n.body.empty())
@@ -1125,10 +1137,17 @@ Entity *Vm::create(const ObjectInfo &info, int tile_x, int tile_y, int level, in
                 e->tree_table = t;
     }
     if (e->person) {
+        // First what their bodystring says, as the exe, the record over it (FUN_005f4ba0, sims.c 389441-389462).
+        body_person_data(content, *e);
         // A Sim's lasting person data comes from the neighbourhood.
+        // (One made with no record is given one, as the exe's FUN_0054f470: an installed kind only, which the
+        // house's load gave one already unless its file came in since; a Sim made in play has its own.)
+        if (hood && !hood->by_guid(info.guid) && content.objects().by_guid.count(info.guid))
+            add_kind_record(*hood, info);
         if (hood)
             if (const Neighbor *n = hood->by_guid(info.guid)) {
                 std::copy(n->person_data.begin(), n->person_data.end(), e->person_data.begin());
+                body_person_data(content, *e, true);
                 e->person_data[31] = n->id;   // NeighborId
                 clear_lot_marks(e->person_data);   // (a record kept from before 2026-11-18: see store_people)
                 // Their inventory too: the exe keeps a Sim's tokens on the neighbour, so whoever is made on a lot
@@ -1274,11 +1293,32 @@ void Vm::load_lot()
     // One of them who doesn't live here any more (the family moved out, another moved into the lot
     // as its file has it) is left out, not taken for one of the new family.
     static const bool alias_off = TS_ENV("TS_ALIAS_OFF") != nullptr;
-    auto resident_named = [&](const std::string &name) {
-        auto it = std::find_if(residents.begin(), residents.end(), [&](uint32_t guid) {
-            const ObjectInfo *who = content.object(guid);   // (the neighbour's own name is the file's: user00035)
-            return who && (who->name == name || who->label == name);
-        });
+    // Which resident a lot's Sim of that name is. The character's catalogue name is read in the game's language, and
+    // Unleashed's pets have their own names in US English only ("Maggie" there, the template cat's "Luna" in every
+    // other language): in any other language no pet's name was found, the first resident left was taken for it, and
+    // the family came out against the lot's Sims in the wrong order. Each then had another's saved record: person
+    // data, motives, place. Ginia Kat with a cat's (its "is a cat" flag too: she took the stairs by the cat's
+    // routine, with a cat's animation), Brad Burb with his dog's, the Goths with their cats', the Hicks with their
+    // dogs' ("Sim can't go upstairs", TheSimsVita-release issue 6, with a video of the Kats' house). So the name
+    // is also looked for in the character file's own label ("user00039 - Maggie", the same in every language), and
+    // a Sim whose name no resident has takes the first that no other Sim of the lot is named as.
+    // TS_RESIDENT_NAME_OLD=1: as before.
+    static const bool resident_name_old = TS_ENV("TS_RESIDENT_NAME_OLD") != nullptr;
+    auto has_name = [&](uint32_t guid, const std::string &name) {
+        if (!resident_name_old)
+            return resident_has_name(content, guid, name);
+        const ObjectInfo *who = content.object(guid);   // (the neighbour's own name is the file's: user00035)
+        return who && (who->name == name || who->label == name);
+    };
+    auto resident_named = [&](const std::string &name, const LotObject *from) {
+        auto it = std::find_if(residents.begin(), residents.end(), [&](uint32_t guid) { return has_name(guid, name); });
+        if (it == residents.end() && !resident_name_old && from)
+            it = std::find_if(residents.begin(), residents.end(), [&](uint32_t guid) {
+                for (const LotObject *o = from + 1; o < lot.objects.data() + lot.objects.size(); o++)
+                    if (o->person && !content.object(o->guid) && has_name(guid, o->type_name))
+                        return false;   // (another of the lot's Sims, still to come, is that resident)
+                return true;
+            });
         if (it == residents.end())
             it = residents.begin();
         const uint32_t guid = *it;
@@ -1319,7 +1359,7 @@ void Vm::load_lot()
                 info = content.object(resident);
             }
         if (!info && o.person && !residents.empty()) {
-            resident = resident_named(o.type_name);
+            resident = resident_named(o.type_name, &o);
             info = content.object(resident);
         }
         if (!info) {
@@ -1330,6 +1370,15 @@ void Vm::load_lot()
         }
         Entity *e = create(*info, o.x, o.y, o.level, o.direction(), o.id);
         made.push_back(e);
+        if (o.person && TS_ENV("TS_LOT_PEOPLE")) {   // debug: the file's record of each Sim, and whose it is taken for
+            std::printf("lot person #%d \"%s\" -> %s%s; data", int(o.id), o.type_name.c_str(), info->label.c_str(), o.restored ? "" : " (not restored)");
+            for (int i = 0; i < 68; i++)
+                std::printf(" %d", int(o.data[i]));
+            std::printf("; person");
+            for (int16_t v : o.person_data)
+                std::printf(" %d", int(v));
+            std::printf("\n");
+        }
         if (o.restored)
             restore_saved(*e, o);
         if (resident)
@@ -1513,6 +1562,11 @@ int Vm::run_import_lot()
 {
     if (TS_ENV("TS_IMPORT_LOT_OFF"))   // tests: as before (the trees not run)
         return 0;
+    return run_tree_on_all("import lot");
+}
+
+int Vm::run_tree_on_all(const char *name)
+{
     int ran = 0;
     std::vector<Entity *> all;
     for (auto &e : entities)
@@ -1520,8 +1574,8 @@ int Vm::run_import_lot()
             all.push_back(e.get());
     for (Entity *e : all) {
         CodeOwner owner;
-        const Routine *tree = e->tree_by_name(*this, "import lot", owner);
-        if (!tree || e->dead)
+        const Routine *tree = e->dead ? nullptr : e->tree_by_name(*this, name, owner);
+        if (!tree)
             continue;
         Frame f;
         f.routine = tree;
@@ -1529,8 +1583,8 @@ int Vm::run_import_lot()
         f.owner = owner;
         f.stack_id = int16_t(e->id);
         f.args.assign(std::max<size_t>(tree->args, 4), 0);
-        e->thread->run_now(std::move(f));
-        std::printf("import lot: #%d %s\n", int(e->id), e->info ? e->info->label.c_str() : "?");
+        std::printf("%s: #%d %s\n", name, int(e->id), e->info ? e->info->label.c_str() : "?");
+        e->thread->run_now(std::move(f));   // (it may remove the object: the bills', the fire's "reset lot")
         ran++;
     }
     return ran;
@@ -1589,6 +1643,71 @@ std::vector<Entity *> Vm::add_missing_globals(int only_type)
                                 unsigned(info.objd.get(Objd::LotCategories)), info.label.c_str(), info.where.c_str());
             }
     return made;
+}
+
+// A door's or a staircase's portal routine marks every part of it in use as it starts ("standard multi-tile
+// entry": FlagOccupied) and frees them as it ends, and anyone else who comes meanwhile waits and gives up
+// ("portal wait"). A Sim whose interaction is dropped while they are inside it never runs the end: the thing they
+// were doing gone (Thread::run: a pet's social object deleted by the other pet while this one was on its way
+// through the stairs to them), a thread stopped. The staircase then stayed in use for good, in the save too:
+// nobody could change storey again (the Kats' house on the test Vita, 2026-11-26, a few minutes in: every Sim and
+// cat waiting at the spiral staircase in turn, none on it; "They don't go up", TheSimsVita-release issue 6).
+// So a staircase marked in use that no Sim's code is inside is freed: looked for every 30 ticks and as a save
+// loads. Those waiting for it are in its code too, in its "portal wait" (the name in every staircase's file,
+// Stair4.iff and the spirals'): they don't count, or one waiter after another kept it. (Staircases only: doors'
+// routines don't wait on the mark, and other portals, the cars' and the pavement's, are their own.)
+// TS_PORTAL_FREE_OFF=1: not.
+int Vm::free_unused_portals(const char *when)
+{
+    static const bool off = TS_ENV("TS_PORTAL_FREE_OFF") != nullptr;
+    if (off)
+        return 0;
+    std::vector<Entity *> marked;
+    for (auto &up : entities) {
+        Entity &e = *up;
+        if (e.dead || e.person || !e.in_world() || !e.flag(FlagOccupied) || e.entry_points.size() <= 15 ||
+            e.entry_points[15].action == 0 || !e.info || ts::fold_path(e.info->semi_global) != "doorglobals")
+            continue;
+        for (const Entity *part : e.group)
+            if (part && !part->dead && part->in_world() && part->level != e.level) {   // a staircase
+                marked.push_back(&e);
+                break;
+            }
+    }
+    if (marked.empty())
+        return 0;
+    // Whose code is run by someone else now (a routine of an object on another's thread), the waiting aside.
+    std::unordered_set<const Entity *> used;
+    std::vector<const Entity *> theirs, waited;
+    for (auto &up : entities) {
+        if (up->dead || !up->thread)
+            continue;
+        theirs.clear();
+        waited.clear();
+        for (const Frame &f : up->thread->stack)
+            if (f.callee && f.callee != up.get()) {
+                theirs.push_back(f.callee);
+                if (f.routine && f.routine->name == "portal wait")
+                    waited.push_back(f.callee);
+            }
+        for (const Entity *c : theirs)
+            if (std::find(waited.begin(), waited.end(), c) == waited.end())
+                used.insert(c);
+    }
+    int freed = 0;
+    for (Entity *e : marked) {
+        bool in_use = used.count(e) != 0;
+        for (const Entity *part : e->group)
+            in_use = in_use || (part && used.count(part) != 0);
+        if (in_use)
+            continue;
+        e->set_flag(FlagOccupied, false);
+        freed++;
+        if (freed == 1)
+            std::printf("portal: #%d %s was in use with nobody in its code (%s, tick %u): freed\n", int(e->id),
+                        e->info->label.c_str(), when, unsigned(ticks));
+    }
+    return freed;
 }
 
 void Vm::collect_free_ids()
@@ -1654,6 +1773,66 @@ void Vm::store_people()
 // six others; the next morning's, thirteen. So: not kept in the record, and taken off a record or a Sim made
 // from one (a negative 59 is a state of the Sim's own, "not to be approached": kept).
 // TS_KEEP_LOT_MARKS=1: as before. (What the exe writes into its neighbour records wasn't read.)
+bool resident_has_name(Content &content, uint32_t guid, const std::string &name)
+{
+    const ObjectInfo *who = content.object(guid);
+    if (!who)
+        return false;
+    if (who->name == name || who->label == name)
+        return true;
+    const size_t dash = who->label.find(" - ");
+    return dash != std::string::npos && who->label.compare(dash + 3, std::string::npos, name) == 0;
+}
+
+// The exe, making any person (FUN_005f4ba0, sims.c 389441-389449): the person data zeroed, then the look loaded
+// (FUN_005d1910, 366344-366440, the vtable 0x991960's slot 0x14), which takes three of them from the bodystring
+// (the STR# the OBJD names, 200 for all 1,041 people of the game's): entry 12 the gender and kind (65: male 0,
+// female 1, dogmale 2, dogfemale 3, catmale 4, catfemale 5, any other left as it is), 13 the age (58), 14 the skin
+// tone (60: its place in STR# 8192 "skin colors" of the person's semi-global file, 0 where it isn't there). Only
+// then the neighbour's record (FUN_0054f470), and of it the fields its version has: none of a record never saved,
+// as nearly every NPC's is. Ours had the record alone, so the janitors, barmaids, vendors, clerks and directors were
+// all male, of age 0 and no skin tone, and the pet shops' animals and the raccoon people. Read in the original on
+// 2026-11-30: the paper girl 1 / 10 / 0 (her tone is "white", which the table hasn't), the raccoon 2 / 27 / 1, Jon
+// Bon Jovi 0 / 27 / 1. The dragons' file (DragonGlobals) has no such table: theirs comes out 4 / 27 / 0.
+// `kept` is ours alone: a record or a lot saved by a build before this one holds the zeros, and would put them back
+// for ever. One with no tone and either no age or no kind is taken for one of those, and has from the body what it
+// has at 0, no more: the game's code sets some itself (the raccoon's and the dragons' age, so in such a save they
+// are 0 / 27 / 0), and none of the game's own records differs from its body. The paper girl's 1 / 10 / 0 is left.
+// TS_BODY_DATA_OLD=1: the record alone, as before. (TS_BODY_DATA_LOG, debug: what each person comes out with.)
+void body_person_data(Content &content, Entity &e, bool kept)
+{
+    static const bool old = TS_ENV("TS_BODY_DATA_OLD") != nullptr;
+    if (!e.person || !e.info || e.person_data.size() <= 65)
+        return;
+    const bool log = TS_ENV("TS_BODY_DATA_LOG") != nullptr;
+    const bool missing = e.person_data[60] == 0 && (e.person_data[58] == 0 || e.person_data[65] == 0);
+    if (!old && (!kept || missing)) {
+        const std::vector<std::string> body = sim_body_strings(content, *e.info);
+        static const char *const kKinds[] = { "male", "female", "dogmale", "dogfemale", "catmale", "catfemale" };
+        for (int k = 0; body.size() > 12 && k < 6; k++)
+            if (iequals_path(body[12], kKinds[k]) && (!kept || e.person_data[65] == 0))
+                e.person_data[65] = int16_t(k);
+        if (body.size() > 13 && (!kept || e.person_data[58] == 0))
+            e.person_data[58] = int16_t(std::atoi(body[13].c_str()));
+        if (body.size() > 14) {
+            e.person_data[60] = 0;
+            if (const IffChunk *c = e.code.semi ? e.code.semi->iff.find("STR#", 8192) : nullptr) {
+                StringTable tones;
+                std::string err;
+                if (parse_str(e.code.semi->body(*c), c->size, tones, err))
+                    for (size_t i = 1; const std::string *tone = tones.get(i); i++)
+                        if (iequals_path(body[14], *tone)) {
+                            e.person_data[60] = int16_t(i);
+                            break;
+                        }
+            }
+        }
+    }
+    if (log)
+        std::printf("body data%s: #%d %s (%08x): kind %d, age %d, skin %d\n", kept ? missing ? ", nothing kept" : ", kept" : "", int(e.id),
+                    e.info->label.c_str(), unsigned(e.info->guid), int(e.person_data[65]), int(e.person_data[58]), int(e.person_data[60]));
+}
+
 void clear_lot_marks(std::vector<int16_t> &person_data)
 {
     static const bool keep = TS_ENV("TS_KEEP_LOT_MARKS") != nullptr;
@@ -1662,6 +1841,17 @@ void clear_lot_marks(std::vector<int16_t> &person_data)
     if (person_data[59] > 0)
         person_data[59] = 0;
     person_data[79] = int16_t(person_data[79] & ~1);   // (the sofa's "seated here" mark, set with 59)
+    // And "not to be interrupted" with the walk's two values beside it (person data 71, 72 and 73): a moment's
+    // state of a walk on a lot, set by the game's "route waiting animation" while someone is waited for and put
+    // back ten ticks later. Stored in the record while it was set, it came back with every later visit: a police
+    // officer made from her record already marked never looked at her queue, her half of an arrest was never
+    // started, and she and the burglar stood there for good, at every burglary she was sent to (the owner's save
+    // of 2026-12-02; shown on the PC by sending a second burglar to that lot). The exe zeroes them when it sets a
+    // person up afresh, in the same place as 59 (FUN_005f0e30, sims.c 386744-386752: 0x606 is person data 59, then
+    // FUN_005f4dc0, which writes 0x61e and 0x622: 71 to 73). TS_KEEP_DEAF_MARK=1: kept, as before.
+    static const bool keep_deaf = TS_ENV("TS_KEEP_DEAF_MARK") != nullptr;
+    if (!keep_deaf)
+        person_data[71] = person_data[72] = person_data[73] = 0;
 }
 
 void Vm::deal_interests(Entity &e)
@@ -1983,6 +2173,95 @@ int Vm::rescue_stranded()
     return rescued;
 }
 
+// Not another neighbourhood's character. The exe's table of definitions has the Characters folder of the
+// neighbourhood it has open and no other's; the install's table here has every neighbourhood's
+// ("UserData2/Characters/User00002.iff"), and left in, the PC's own neighbourhood 1, which lacks nothing,
+// was given 618 records, the people of the seven others. A neighbourhood whose folder is not known
+// takes none of them.
+static bool other_neighbourhoods(const Neighborhood &hood, const ObjectInfo &info)
+{
+    std::vector<std::string> parts(1);
+    for (char c : info.where) {
+        if (c == '/' || c == '\\' || c == ':')
+            parts.emplace_back();
+        else
+            parts.back() += c;
+    }
+    std::string own = hood.folder;
+    while (!own.empty() && (own.back() == '/' || own.back() == '\\'))
+        own.pop_back();
+    own = fold_path(own.substr(own.find_last_of("/\\:") + 1));
+    for (size_t i = 1; i < parts.size(); i++)
+        if (fold_path(parts[i]) == "characters" && fold_path(parts[i - 1]).compare(0, 8, "userdata") == 0)
+            return own.empty() || fold_path(parts[i - 1]) != own;
+    return false;
+}
+
+// A record for every installed kind of person the neighbourhood has none of, as the exe at every house
+// load (FUN_0054eb20 calls FUN_0054dc30, sims.c 258072-258150: every object definition whose type, OBJD
+// word 9, is 2, 0x200, 0x400, 0x800 or 0x1000 and that no record is of is given one by FUN_00547090),
+// and when a person is made with none (FUN_0054f470, sims.c 258763). Ours did neither. The game's code
+// finds a character by its kind's record (73 places: the phone's butler, masseurs, caterer and animal
+// control, the party's mime and crashers, the chemistry set's agent, the tragic clown), and in a
+// neighbourhood with no such record the search found nobody and the call did nothing, with no word of
+// it ("the butler never comes": the neighbourhoods ours starts from have 13 or 21 kinds, the PC's 252).
+// The record as the exe's builder leaves it (FUN_005aac70, sims.c 332607): its id, its kind, no person
+// data (the "has data" word 0), no relationships; its name the object's file name without ".iff" in
+// lower case (as all 280 records without data of the PC's neighbourhood: "robot", "npc_superstar_butler").
+// The id is NOT the exe's. It takes the last free slot of its list, else a new one at the end
+// (FUN_00547090, sims.c 252924-252974). Ours always takes a new one, past every id in use and past the
+// highest the engine's save names (saved_neighbor_top: a Sim a lot's game made is in its lot's save
+// alone until that lot is opened): the engine's save knows a record by its id alone, so a gap may be
+// such a Sim's, and an id used twice would lay one's data on another. Nothing already there is moved
+// or renumbered. The engine's save keeps these records' ids, kinds and names (save.cpp, version 19).
+// TS_KIND_RECORDS_OLD=1: none added, as before.
+Neighbor *add_kind_record(Neighborhood &hood, const ObjectInfo &info)
+{
+    static const bool old = TS_ENV("TS_KIND_RECORDS_OLD") != nullptr;
+    const int type = info.objd.get(Objd::ObjectType);
+    if (old || !(type == 2 || type == 0x200 || type == 0x400 || type == 0x800 || type == 0x1000) || hood.by_guid(info.guid) ||
+        other_neighbourhoods(hood, info))
+        return nullptr;
+    int top = hood.saved_neighbor_top;
+    for (const Neighbor &n : hood.neighbors)
+        top = std::max<int>(top, n.id);
+    if (top >= 32000)   // (ids are 16 bits, and the game's code reads them signed)
+        return nullptr;
+    Neighbor n;
+    n.id = int16_t(top + 1);
+    n.guid = info.guid;
+    n.name = info.where.substr(info.where.find_last_of("/\\:") + 1);   // (npos + 1 is 0: the whole of it)
+    if (n.name.size() > 4 && fold_path(n.name.substr(n.name.size() - 4)) == ".iff")
+        n.name.resize(n.name.size() - 4);
+    for (char &c : n.name)
+        if (c >= 'A' && c <= 'Z')
+            c = char(c - 'A' + 'a');
+    n.kind_added = true;
+    // At the end, the highest id (the list is in order of id), moving nothing already there unless
+    // the room runs out: the room made first, as for a made Sim (create_sim.cpp).
+    if (hood.neighbors.size() == hood.neighbors.capacity())
+        hood.neighbors.reserve(hood.neighbors.size() + 256);
+    hood.neighbors.push_back(std::move(n));
+    return &hood.neighbors.back();
+}
+
+int add_kind_records(Content &content, Neighborhood &hood)
+{
+    int added = 0, first = 0, last = 0;
+    for (const auto &[guid, info] : content.objects().by_guid)   // the install's own table: not the Sims made in play
+        if (const Neighbor *n = add_kind_record(hood, info)) {
+            first = added++ ? first : n->id;
+            last = n->id;
+            if (TS_ENV("TS_KIND_RECORDS_LIST"))   // debug: each record added
+                std::printf("kind record %d: %08x %s (type %d, %s)\n", int(n->id), unsigned(guid), n->name.c_str(),
+                            int(info.objd.get(Objd::ObjectType)), info.where.c_str());
+        }
+    if (added)
+        std::printf("neighbourhood: %d records added for installed kinds of person that had none (ids %d to %d; %lu records now)\n",
+                    added, first, last, (unsigned long)hood.neighbors.size());
+    return added;
+}
+
 // Global 9, the number of the family on the lot, as the exe sets it at every lot load (sims.c
 // 258581-258609: the family whose house this is, else the travelling family on its away lot, else
 // 0). Ours never set it: on a lot empty in its file (the Bobs', House06) it stayed 0 after the move
@@ -2001,7 +2280,7 @@ void Vm::set_family_global()
         globals[9] = number;
 }
 
-void Vm::move_in(int16_t family_id)
+void Vm::move_in(int16_t family_id, bool new_household)
 {
     const Family *fam = hood ? hood->family_by_id(family_id) : nullptr;
     if (!fam)
@@ -2076,9 +2355,36 @@ void Vm::move_in(int16_t family_id)
             selected_id = e->id;
             break;
         }
+    // A new household's first day, as the exe's first load of the lot after a move-in (FUN_0054eb20, sims.c
+    // 258656-258668, under the family's flag bit 2 that the move-in sets, FUN_0054f670, with the family on the
+    // lot): the clock put to the "new family start hour" (FUN_00557260(DAT_00a670a8, 0): 7:00), then the tree
+    // "reset lot" run on every object that has one. Ours did neither. The clock stayed the lot file's or its
+    // save's (the shipped houses stand anywhere from 8:41 to 14:15), and what the lot's objects had kept from
+    // before stayed too. The Visit Generator's "reset lot" (4111) clears its attribute 7, "the welcome wagon
+    // has been": left at 1 by a household that lived there before, on a lot loaded from its save, the new one
+    // never got those two callers, the only people who come to the door unasked in its whole time there; and
+    // arriving after 9:00 the first day lost them and the day's first walk-bys (the original gives a new
+    // household 8 arrivals on day 1 and 6 on each later day; the owner, 2026-12-01: too few visitors). The
+    // other trees of that name: the bills and a fire go, the mailbox and the paper's controller start their
+    // counts again, the tragic clown goes, the help system starts over. After the family is made: the Visit
+    // Generator's tree makes any member of the household not yet on the lot, and skips those who are.
+    // The exe's other three resets there (FUN_00556620, the books: done above; FUN_00557150 and FUN_0056ac90:
+    // counters I have not matched to anything of ours) are not made. TS_MOVE_IN_DAY_OLD=1: neither.
+    if (new_household && !TS_ENV("TS_MOVE_IN_DAY_OLD")) {
+        clock.hours = 7;
+        clock.minutes = 0;
+        clock.fraction = 0;
+        if (globals.size() > 6) {
+            globals[0] = 7;
+            globals[5] = 0;
+            globals[6] = 0;
+        }
+        const int ran = run_tree_on_all("reset lot");
+        std::printf("family: a new household: the clock at 7:00, \"reset lot\" run on %d objects\n", ran);
+    }
 }
 
-void Vm::refresh_people()
+void Vm::refresh_people(bool home_again)
 {
     if (!hood)
         return;
@@ -2104,7 +2410,15 @@ void Vm::refresh_people()
             e->person_data[59] = taken_with;
             e->person_data[79] = int16_t((e->person_data[79] & ~1) | seat_mark);
         }
-        if (e->tokens.empty())
+        // The inventory. Coming home (the lot parked while they were away) it is the neighbourhood's, whatever
+        // they held when they left: ours took it only into an empty one, so a Sim who owned anything (a wand,
+        // MagiCoins, a hotel key, an earlier gift) came home with the inventory they had left with, what they
+        // bought away gone and what they gave away back, and the home's next save wrote that over the
+        // neighbourhood's ("buying things from old town and then its gone in inventory": a player on v1.2,
+        // 2026-11-24). Mid-play (a pet made a person, a move in) the Sims' own are the newer: left.
+        // TS_HOME_TOKENS_OLD=1: only into an empty one, as before.
+        static const bool home_tokens_old = TS_ENV("TS_HOME_TOKENS_OLD") != nullptr;
+        if (e->tokens.empty() || (home_again && !home_tokens_old))
             e->tokens = n->tokens;
         deal_interests(*e);
     }
@@ -2293,11 +2607,23 @@ Entity *Vm::create_with_parts(const ObjectInfo &info, int tile_x, int tile_y, in
     // definitions in the file with its master id, each at its offset.
     std::vector<Entity *> parts;
     Entity *lead = nullptr;
+    // In the file's own numbering: they come out of a hash map, whose order differs between runs,
+    // and the order they are made in is the order they are drawn in where two tiles share a depth
+    // (the two middle tiles of a 2x2). TS_PART_ORDER_OLD=1: the hash map's order, as before.
+    std::vector<const ObjectInfo *> found;
     for (const auto &entry : content.objects().by_guid) {
         const ObjectInfo &o = entry.second;
         if (o.ref.path != info.ref.path || o.ref.offset != info.ref.offset || o.objd.get(Objd::MasterID) != master ||
             o.objd.get(Objd::SubIndex) == 0xffff)
             continue;
+        found.push_back(&o);
+    }
+    if (!TS_ENV("TS_PART_ORDER_OLD"))
+        std::sort(found.begin(), found.end(), [](const ObjectInfo *a, const ObjectInfo *b) {
+            return a->objd.get(Objd::SubIndex) < b->objd.get(Objd::SubIndex);
+        });
+    for (const ObjectInfo *op : found) {
+        const ObjectInfo &o = *op;
         const uint16_t sub = o.objd.get(Objd::SubIndex);
         const int ox = int8_t(sub >> 8), oy = int8_t(sub & 0xff);
         int rx = ox, ry = oy;
@@ -2375,6 +2701,8 @@ void Vm::tick()
         apply_stations();
     if (ticks % 300 == 0)   // (cheap: one lookup an object; logs only what's wrong)
         check_object_order("tick");
+    if (ticks % 30 == 7)
+        free_unused_portals("in play");
     if (!animations_ahead.empty())   // (the read-ahead's next stage asked for as the first arrives)
         animations_ahead.erase(std::remove_if(animations_ahead.begin(), animations_ahead.end(),
                                               [this](const std::string &name) { return !animation_waits(name); }),

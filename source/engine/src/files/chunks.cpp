@@ -66,16 +66,27 @@ const std::string *StringTable::get(size_t index, uint8_t language) const
 {
     if (indexed && language == 1)   // (the shown language, or English where it has none)
         return index < english.size() ? &items[english[index]].value : nullptr;
+    // The shown language's, else English (US)'s: also where the shown language has the place but nothing in it.
+    // Objects made with English alone (the Maxis downloads: DormChairLiving.iff's "Comfortably Distressed Easy
+    // Chair") carry empty strings for every other language: in English (UK) the catalogue showed the object's
+    // file label ("Chair - Living - Dorm") and no description (seen taking the release's pictures, 2026-11-26).
+    // TS_STR_EMPTY_OLD=1: the empty one, as before.
+    static const bool empty_old = std::getenv("TS_STR_EMPTY_OLD") != nullptr;
+    const std::string *blank = nullptr;
     for (uint8_t lang : { language, uint8_t(1) }) {
         size_t n = 0;
         for (const StringItem &it : items) {
             if (it.language != lang)
                 continue;
-            if (n++ == index)
-                return &it.value;
+            if (n++ == index) {
+                if (!it.value.empty() || lang == 1 || empty_old)
+                    return &it.value;
+                blank = &it.value;
+                break;
+            }
         }
     }
-    return nullptr;
+    return blank;
 }
 
 static bool parse_str_items(const uint8_t *data, size_t size, StringTable &out, std::string &error);
@@ -175,8 +186,40 @@ static std::vector<uint32_t> shown_places(const std::vector<StringItem> &items)
     static const bool data_old = std::getenv("TS_STR_DATA_OLD") != nullptr;
     if (!data_old && data_table(items, english))
         return english;
+    // A string never translated: the same words in this language's place as in three or more other languages',
+    // and not English (US)'s. The Maxis downloads and Unleashed's premade pets were written in some languages
+    // only, the rest left holding the object's working name or the template's: DormChairLiving.iff's "Chair -
+    // Living - Dorm" for the "Comfortably Distressed Easy Chair" in English (UK), Italian and twelve more (French,
+    // German, Dutch and others have their own), every pet "Luna" outside English (US). English (US)'s is shown
+    // for those. (Seen taking the release's pictures in English (UK), 2026-11-26.) TS_STR_LEFTOVER_OLD=1: not.
+    static const bool leftover_old = std::getenv("TS_STR_LEFTOVER_OLD") != nullptr;
+    std::vector<std::vector<uint32_t>> others;   // the other languages' places, a list a language
+    if (!leftover_old) {
+        std::vector<int> list_of(256, -1);
+        for (size_t i = 0; i < items.size(); i++) {
+            const uint8_t l = items[i].language;
+            if (l == 1 || l == lang)
+                continue;
+            if (list_of[l] < 0) {
+                list_of[l] = int(others.size());
+                others.emplace_back();
+            }
+            others[size_t(list_of[l])].push_back(uint32_t(i));
+        }
+    }
+    auto leftover = [&](size_t i) {
+        if (others.size() < 3)
+            return false;
+        const std::string &mine = items[own[i]].value;
+        if (mine == items[english[i]].value)
+            return false;
+        int same = 0;
+        for (const std::vector<uint32_t> &o : others)
+            same += i < o.size() && items[o[i]].value == mine;
+        return same >= 3;
+    };
     for (size_t i = 0; i < english.size() && i < own.size(); i++)
-        if (!items[own[i]].value.empty() && (data_old || !numbers_only(items[english[i]].value)))
+        if (!items[own[i]].value.empty() && (data_old || !numbers_only(items[english[i]].value)) && !leftover(i))
             english[i] = own[i];
     return english;
 }

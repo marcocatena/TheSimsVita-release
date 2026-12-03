@@ -331,6 +331,89 @@ int Neighborhood::family_friends(const Family &family, int threshold) const
     return int(friends.size());
 }
 
+const Neighbor *Neighborhood::mixed_up_with(uint32_t guid, const int16_t *data, size_t count) const
+{
+    static const int kPersonality[5] = { 2, 3, 5, 6, 7 };
+    if (file_person_data.empty() || count < 8)
+        return nullptr;
+    const Neighbor *me = by_guid(guid);
+    if (!me)
+        return nullptr;
+    const auto mine = file_person_data.find(me->id);
+    if (mine == file_person_data.end() || mine->second.size() < 8)
+        return nullptr;
+    auto same = [&](const std::vector<int16_t> &record) {
+        for (int k : kPersonality)
+            if (record[size_t(k)] != data[k])
+                return false;
+        return true;
+    };
+    if (same(mine->second))
+        return nullptr;   // their own
+    for (const Family &f : families) {
+        if (std::find(f.members.begin(), f.members.end(), guid) == f.members.end())
+            continue;
+        for (uint32_t other : f.members) {
+            const Neighbor *n = other != guid ? by_guid(other) : nullptr;
+            if (!n)
+                continue;
+            const auto theirs = file_person_data.find(n->id);
+            if (theirs != file_person_data.end() && theirs->second.size() >= 8 && same(theirs->second))
+                return n;
+        }
+    }
+    return nullptr;
+}
+
+bool Neighborhood::undo_clerk_start(uint32_t guid, int16_t *data, size_t count) const
+{
+    if (count <= 65)
+        return false;
+    for (int k : { 2, 3, 4, 5, 6, 7 })
+        if (data[k] != 1000)
+            return false;
+    const Neighbor *me = by_guid(guid);
+    if (!me)
+        return false;
+    bool in_family = false;
+    for (const Family &f : families)
+        in_family = in_family || std::find(f.members.begin(), f.members.end(), guid) != f.members.end();
+    if (!in_family)
+        return false;   // (a clerk, a townie made so: theirs)
+    const std::vector<int16_t> *was = nullptr;
+    if (auto it = file_person_data.find(me->id); it != file_person_data.end())
+        was = &it->second;
+    for (const MadeSim &m : made)
+        if (m.guid == guid && !was)
+            was = &m.person_data;
+    if (!was || was->size() <= 65)
+        return false;
+    bool was_so = true;
+    for (int k : { 2, 3, 5, 6, 7 })
+        was_so = was_so && (*was)[size_t(k)] == 1000;
+    if (was_so)
+        return false;
+    for (int k : { 2, 3, 4, 5, 6, 7, 65 })
+        data[k] = (*was)[size_t(k)];
+    return true;
+}
+
+void Neighborhood::put_right(int16_t *data, size_t count, const std::vector<int16_t> &wrong, const std::vector<int16_t> &right)
+{
+    // Who the Sim is and has become: personality and skills (1-26), interests, job, age (46-58), skin (60), job
+    // performance, sex and kind, and the rest to 70. Not what a lot keeps on its Sims while they are there
+    // (0, 27-45, 59, 62 and from 71 on), nor the neighbour (31) and family (61) numbers.
+    const size_t n = std::min({ count, wrong.size(), right.size(), size_t(71) });
+    for (size_t i = 1; i < n; i++) {
+        if ((i >= 27 && i <= 45) || i == 59 || i == 61 || i == 62)
+            continue;
+        if (i >= 9 && i <= 18)
+            data[i] = int16_t(std::clamp(int(right[i]) + int(data[i]) - int(wrong[i]), 0, 1000));
+        else if (data[i] == wrong[i])
+            data[i] = right[i];
+    }
+}
+
 bool Neighborhood::in_a_family(uint32_t guid) const
 {
     for (const Family &f : families)
@@ -448,6 +531,7 @@ bool load_neighborhood(Content &content, const std::string &user_data, Neighborh
 {
     MemScope scope(MemKind::Hood);   // (counted as the neighbourhood's on the Vita: core/memory_kind.h)
     out = Neighborhood();
+    out.folder = user_data;
     if (const FileRef *work = content.file("work.iff"))
         if (const LoadedIff *f = content.load(*work))
             for (const IffChunk &c : f->iff.chunks)
@@ -620,6 +704,13 @@ bool load_neighborhood(Content &content, const std::string &user_data, Neighborh
             }
         }
     }
+    // What the file's families' Sims started as (Neighborhood::mixed_up_with).
+    out.file_person_data.clear();
+    for (const Family &f : out.families)
+        if (f.members.size() >= 1)   // (one alone too, since 2026-11-26: undo_clerk_start; mixed_up_with needs two)
+            for (uint32_t guid : f.members)
+                if (const Neighbor *n = out.by_guid(guid); n && n->person_data.size() >= 8)
+                    out.file_person_data[n->id] = n->person_data;
     return true;
 }
 
