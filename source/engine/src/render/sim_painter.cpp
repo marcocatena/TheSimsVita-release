@@ -40,6 +40,33 @@ inline uint64_t pose_us(FastClock::time_point from)
 
 bool g_pose_neon = TS_ENV("TS_POSE_NEON_OFF") == nullptr;
 
+int look_drawn()
+{
+    // (Read at the first pose or snapshot, not before main: the console takes it from env.txt there.)
+    static const int level = TS_ENV("TS_LOOK_DRAWN") ? std::atoi(TS_ENV("TS_LOOK_DRAWN")) : 0;
+    return level;
+}
+
+std::string look_drawn_text(const SimLook &look)
+{
+    std::string text = look.skeleton;
+    for (const SimLook::Part &part : look.parts) {
+        if (part.suit.empty())
+            continue;
+        text += "; " + part.suit;
+        if (!part.textures.empty()) {
+            text += "[";
+            bool first = true;
+            for (const auto &[tag, tex] : part.textures) {
+                text += (first ? "" : ",") + tag + "=" + tex;
+                first = false;
+            }
+            text += "]";
+        }
+    }
+    return text;
+}
+
 PoseProfile take_pose_profile()
 {
     PoseProfile p;
@@ -534,6 +561,30 @@ bool draw_sim_turned(DrawList *out, DrawMesh *mesh_out, const Projector &p, Char
             for (const Use &u : uses)
                 lookups->uses.push_back({ u.mesh, u.texture, u.bones });
             lookups->problem = problem.substr(problem_before);
+        }
+    }
+    // Debug (TS_LOOK_DRAWN): what this pose is drawn from. `uses` is the list the triangles below take their
+    // meshes and textures from, whichever branch above filled it, so the line says what is drawn and not
+    // what the look names. Nothing here changes the pose.
+    if (lookups && mesh_out && lookups->who.known && look_drawn()) {
+        const PoseLookups::Who &who = lookups->who;
+        uint64_t about = look_key;
+        auto mix = [&about](uint64_t v) { about = (about ^ v) * 1099511628211ull; };
+        for (const Use &u : uses)
+            mix(uint64_t(reinterpret_cast<uintptr_t>(u.mesh))), mix(uint64_t(reinterpret_cast<uintptr_t>(u.texture)));
+        mix(who.id), mix(who.serial), mix(who.guid), mix(uint16_t(who.neighbour)), mix(uint16_t(who.outfit)), mix(let_go);
+        if (about == 0)
+            about = 1;
+        if (look_drawn() >= 2 || about != lookups->logged || ++lookups->logged_poses >= 600) {
+            lookups->logged = about;
+            lookups->logged_poses = 0;
+            std::string drawn;
+            for (const Use &u : uses)
+                drawn += (drawn.empty() ? "" : "; ") + u.mesh->name + "=" + library.texture_name(u.texture);
+            std::printf("look drawn: #%d serial %u neighbour %d guid 0x%08X data8 %d tick %u | asked %s | drawn (%s) on %s: %s\n",
+                        int(who.id), unsigned(who.serial), int(who.neighbour), unsigned(who.guid), int(who.outfit), unsigned(who.tick),
+                        look_drawn_text(look).c_str(), fast ? "kept" : "by name", sk->name.c_str(),
+                        drawn.empty() ? "nothing" : drawn.c_str());
         }
     }
     g_pose_us[0] += pose_us(t_part);

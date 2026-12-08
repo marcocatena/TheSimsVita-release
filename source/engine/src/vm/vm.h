@@ -518,6 +518,9 @@ public:
         // `stairs_approached`: made already for this instruction (as `portals`).
         bool to_stairs = false, stairs_approached = false;
         uint16_t stairs_room = 0;
+        // The lot's version (Vm::lot_version) the walk last looked at its way under: a change meanwhile (the
+        // player building) and the rest of the way is looked at again (route_progress).
+        uint32_t lot_seen = 0;
         // The staircases (and pool ladders) of one run of a walk instruction, by their parts: the one whose code was
         // last run for it, those whose code has been run, and those out for the rest of it (primitives_world.cpp,
         // stairs_run).
@@ -809,6 +812,14 @@ public:
 
     // Creates every object on the lot and runs its init and main.
     void load_lot();
+    // load_lot's first half: the lot file's objects made and placed, their parts grouped, nothing run.
+    // objects_only: without the people and the global objects.
+    std::vector<Entity *> make_lot_objects(bool objects_only, const ShareArrival **arrival = nullptr);
+    // A save's multi-tile objects missing parts the lot file has (saves written by builds that failed to place
+    // them): each such part made, from the file, where the file's loader puts it. Called by load_state once the
+    // saved objects and their groups are in, before any code runs; returns the parts made (and in `restored`,
+    // for each, whether the file has saved state for it). Nothing for a save whose objects are whole.
+    std::vector<Entity *> repair_missing_parts(std::vector<bool> &restored);
     // A lot that came from somewhere else (the exe: one whose file has an EXPi chunk; ours: a lot
     // that arrived by Ad hoc Share, at its first load here): each object's "import lot" tree, by
     // name, as the exe's lot loader broadcasts it (FUN_0054eb20 -> FUN_0052c290). The game's
@@ -862,6 +873,9 @@ public:
     bool animation_sync = false;      // (waited long enough: read now after all)
     std::map<std::string, uint32_t> requested_files;   // the files asked of the reader, and the tick each was asked
     std::map<std::string, uint32_t> create_waits;   // Create Object waiting for a file: since when (create_object)
+    // A neighbour's person being made while their file is read (create_object): the neighbour id, who makes them
+    // (the creator's object id) and since when. Not saved: a wait under way when the lot is saved claims again.
+    std::map<int16_t, std::pair<uint16_t, uint32_t>> create_claims;
     bool animation_waits(const std::string &name);
     // Animations read ahead (read_ahead_animations) not all in yet: followed up each tick, a bundle
     // taken in as it arrives and its .cfp asked for, so both are in before the code plays it.
@@ -1038,6 +1052,9 @@ public:
     int fixed_answer(const Routine &r, const CodeOwner &owner, const Frame &caller);
     // In a pool's room (swimming: routes through water only, swims instead of walking; FreeSO InPool).
     bool in_pool(const Entity &e) const;
+    // What water is to a walker's plans (routing.cpp water_blocks): 0 it walks (pool water solid), 1 it
+    // swims (land solid; ladders the way out), 2 an animal in a pool's water: nothing solid, so it walks out.
+    int water_walker(const Entity &e) const;
     // The walking/standing animations for where a Sim is: the swim table in a pool.
     const std::vector<std::string> &moves(const Entity &e) const;
     // Works the rooms out from the walls, once.
@@ -1051,6 +1068,9 @@ public:
     void collect_free_ids();
     // A door or staircase marked in use (FlagOccupied) with nobody in its code: freed. Returns how many.
     int free_unused_portals(const char *when);
+    // Every object's in-use mark (FlagOccupied) let go, when ours has just taken every person off the lot and
+    // dropped their code (a visit's lot started afresh, a lot cleared for building). Returns how many parts.
+    int free_all_in_use(const char *when);
     // The game's global objects (OBJD Global 1) the lot lacks, made out of the world and returned
     // without their Init run (load_lot and load_state run it).
     // only_type >= 0: only those of that OBJD type (a save: the gift tokens, 12; the area controllers a
@@ -1125,6 +1145,10 @@ public:
     int restore_missing_family(const Entity *beside = nullptr);
     // Other families' members left on this lot by a trip's save, taken off it (see vm.cpp).
     int remove_visiting_families();
+    // A lot with no family opened from the neighbourhood to be built on, made ready as the exe's
+    // FUN_00531a70 does it: nothing shuts build and buy mode, every person goes, and the objects
+    // marked for it (OBJD ResetLotAction) are started again (1) or removed (2). How many people went.
+    int clear_for_building();
     // A home with two living Sims of the same family member (a move-in that made everyone twice, to
     // 2026-11-16): the extra removed, the one the player had selected kept (else the first). How many went.
     int remove_family_clones();
@@ -1782,5 +1806,7 @@ std::vector<float> walk_costs_from(Vm &vm, const Entity &walker, int level, int 
                                    const std::vector<std::pair<int, int>> &tiles, const Entity *target = nullptr);
 bool find_path(Vm &vm, const Entity &walker, int16_t to_x16, int16_t to_y16,
                std::vector<std::pair<int16_t, int16_t>> &out, const Entity *target = nullptr);
+// The rest of `walker`'s walk under way crosses water solid to it or a wall built since it was planned (routing.cpp).
+bool path_crosses_new_obstacle(Vm &vm, const Entity &walker);
 
 } // namespace ts::vm

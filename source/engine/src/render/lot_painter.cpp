@@ -1866,6 +1866,10 @@ void pose_one(int i)
         to.parts_found = from.parts_found;
         to.tile_w = from.tile_w;
     }
+    if (look_drawn()) {   // debug (TS_LOOK_DRAWN): who this pose is of, for its line
+        kept.lookups.who = s.who;
+        kept.lookups.who.id = s.id;
+    }
     job.stamp_before = target->pose_stamp;
     job.drawn = draw_sim_mesh(*target, batch.scene->projector, batch.sprites->characters(), s.look, s.x, s.y, s.z, s.direction, pose,
                               job.problem, s.colour, &kept.lookups);

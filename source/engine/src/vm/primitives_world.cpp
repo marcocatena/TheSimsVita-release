@@ -1030,16 +1030,61 @@ Exit create_object(Frame &f, const uint8_t *op)
     // pedestrian marker brings a guest). Only where something reads ahead (the viewer);
     // TS_CREATE_READ_NOW=1: on the spot, as before.
     static const bool read_now = TS_ENV("TS_CREATE_READ_NOW") != nullptr;
+    // A neighbour's person made only once, wait or not. The scripts that bring one in (the pedestrian markers'
+    // "Bring a guest not here already", the dinner's "bring in a sim for eat", ...) look through the people
+    // present for that neighbour id just before this, and the exe's create (FUN_00614700) finishes in the same
+    // call, so nothing comes between their look and the person. Ours can wait here for the file, up to 24
+    // ticks, and while it does the person isn't there yet: a second creator's look found nobody and its
+    // create went through too. Tiffany twice on lot 25, #727 by a marker and #728 by Bob's dinner (the test
+    // Vita, 2026-12-04, build 50a5ec9). So the neighbour is claimed while their file is waited for. Another
+    // creator of the same neighbour then fails, as its own look would have if she were there: the marker
+    // returns true without making anyone, the dinner false, each as for "already here". And a claimer that
+    // finds the person there when it resumes (made meanwhile by a path that didn't wait) fails the same way.
+    // The person list itself is untouched: the claim is seen only here. TS_CREATE_DUP_OLD=1: as before.
+    static const bool dup_old = TS_ENV("TS_CREATE_DUP_OLD") != nullptr;
+    const int16_t neighbour = (op[5] & 4) ? f.stack_id : int16_t(0);
+    const uint16_t creator = f.caller ? uint16_t(f.caller->id) : uint16_t(0);
+    auto here_already = [&] {
+        for (const auto &e : vm.entities)
+            if (e->person && !e->dead && e->person_data.size() > 31 && e->person_data[31] == neighbour)
+                return true;
+        return false;
+    };
+    if (!dup_old && neighbour) {
+        auto c = vm.create_claims.find(neighbour);
+        if (c != vm.create_claims.end() && vm.ticks - c->second.second > 24)
+            vm.create_claims.erase(c), c = vm.create_claims.end();   // (stale: its creator stopped while waiting)
+        if (c != vm.create_claims.end() && c->second.first != creator) {
+            std::printf("create: neighbour %d already being made by #%d (since tick %u), not again by #%d in \"%s\"\n",
+                        int(neighbour), int(c->second.first), unsigned(c->second.second), int(creator),
+                        f.routine ? f.routine->name.c_str() : "?");
+            return Exit::GotoFalse;
+        }
+    }
     if (!read_now && vm.request_file && !f.thread->is_check && !vm.content.loaded(info->ref) && !read_ahead_has(info->ref)) {
         const std::string key = info->ref.path + ":" + std::to_string(info->ref.offset);
         auto [it, fresh] = vm.create_waits.emplace(key, vm.ticks);
         if (fresh)
             vm.request_file(info->ref);
-        if (vm.ticks - it->second < 24)
+        if (vm.ticks - it->second < 24) {
+            if (!dup_old && neighbour)
+                vm.create_claims.emplace(neighbour, std::make_pair(creator, vm.ticks));   // (kept from the first tick of the wait)
             return Exit::ContinueNextTick;
+        }
         vm.create_waits.erase(it);   // (waited long enough: read now)
     } else if (!vm.create_waits.empty()) {
         vm.create_waits.erase(info->ref.path + ":" + std::to_string(info->ref.offset));
+    }
+    if (!dup_old && neighbour) {
+        auto c = vm.create_claims.find(neighbour);
+        if (c != vm.create_claims.end() && c->second.first == creator) {   // the wait over: the claim let go
+            vm.create_claims.erase(c);
+            if (here_already()) {
+                std::printf("create: neighbour %d arrived while #%d waited for their file, not made again in \"%s\"\n",
+                            int(neighbour), int(creator), f.routine ? f.routine->name.c_str() : "?");
+                return Exit::GotoFalse;
+            }
+        }
     }
     Entity *me = f.caller;
     Entity *so = f.stack_object();
@@ -1820,7 +1865,7 @@ bool box_hits_wall(const Vm &vm, const Footprint &box, int level)
 bool slot_spot_scored(const Entity &obj, Entity &walker, const SlotItem &slot, int16_t &x, int16_t &y, int &face,
                       int *entry, Vm &vm, Entity **seat, Entity **in_way = nullptr,
                       const std::vector<std::pair<int16_t, int16_t>> *avoid = nullptr, int *fail_code = nullptr,
-                      Entity **fail_blocker = nullptr)
+                      Entity **fail_blocker = nullptr, bool ignore_people = false)
 {
     constexpr int kAbsolute = 0x200, kIgnoreRooms = 0x800, kRandomScoring = 0x2000, kAverage = 0x10000;
     const int dirs = slot.flags & 255;
@@ -1966,7 +2011,7 @@ bool slot_spot_scored(const Entity &obj, Entity &walker, const SlotItem &slot, i
         // A Sim standing there now (the original tests Sims' footprints, not where they're going):
         // on this tile or one beside it (the first in the entities' order, as before).
         const Entity *standing = nullptr;
-        for (int dy = -1; dy <= 1; dy++)
+        for (int dy = -1; dy <= 1 && !ignore_people; dy++)
             for (int dx = -1; dx <= 1; dx++)
                 if (const ByTile *t = on_tile(tx + dx, ty + dy))
                     for (const Entity *e : t->people)
@@ -2749,7 +2794,7 @@ Exit walk_to(Frame &f, int16_t x, int16_t y, int face, const Entity *target)
     }
     if (route.door_depth && f.thread->stack.size() <= route.door_depth)
         route.door_depth = 0;   // back from a door's portal function: doors open again
-    if (sim.person && f.vm().in_pool(sim)) {
+    if (sim.person && f.vm().water_walker(sim) == 1) {   // (a swimmer: an animal in the water walks out, Vm::water_walker)
         const uint16_t to = f.vm().room_at(sim.level, x / 16, y / 16);
         if (to == 0 || to >= f.vm().rooms.size() || !f.vm().rooms[to].pool) {
             Exit out = Exit::GotoFalse;
@@ -3836,10 +3881,46 @@ Exit route_progress(Frame &f, bool &started)
         }
     }
     if (route.state == Entity::Route::Walking) {
+        Entity &sim = *f.caller;
+        // The lot changed under a walk under way (the player building while it walked): if the rest of its
+        // way now crosses water solid to it or a wall, the way is planned again from where it stands, and if
+        // there is none the walk fails here (path_crosses_new_obstacle). Ours walked on along the old way:
+        // across a pool dug over it (an animal then made to plan again on the water was a swimmer there and
+        // could not get out: Vm::water_walker), and straight through a wall built across it, people and
+        // animals alike, a door put into that wall or not (measured headless, 2026-12-04). Walking through a
+        // wall is wrong whatever the original does; which of the right answers it gives (plan round, or fail
+        // where the walker stands) was not read, and this does what it does for water. Objects bought into the
+        // way are not looked at. TS_EDIT_REPLAN_OLD=1: as before, for water and walls.
+        static const bool replan_old = TS_ENV("TS_EDIT_REPLAN_OLD") != nullptr;
+        if (!replan_old && route.lot_seen != f.vm().lot_version) {
+            route.lot_seen = f.vm().lot_version;
+            if (path_crosses_new_obstacle(f.vm(), sim)) {
+                std::vector<std::pair<int16_t, int16_t>> way;
+                const auto [dx, dy] = route.path.back();
+                const bool again = find_path(f.vm(), sim, dx, dy, way, route.target_id ? f.vm().entity(route.target_id) : nullptr) &&
+                                   !way.empty();
+                if (TS_ENV("TS_QUEUE_WHY"))   // debug
+                    std::printf("walk: #%d's way crosses water or a wall built since it set off: %s\n", int(sim.id),
+                                again ? "planned again" : "no other way, the walk fails here");
+                if (again) {
+                    route.path = std::move(way);
+                    route.next = 0;
+                    route.seg_set = false;
+                    route.to_corner = false;
+                    route.corner_used = false;
+                } else {
+                    route.state = Entity::Route::Idle;
+                    route.path.clear();
+                    play_standing(f.vm(), sim);
+                    route.last_failure = 3;   // no way
+                    end_stairs_guard(f);
+                    return Exit::GotoFalse;
+                }
+            }
+        }
         // Something more important was queued (the interaction is cancelled): the walk
         // stops, a failed route the interaction ends on (FreeSO VMRoutingFrame, unless
         // person data 71, NonInterruptable, says not to).
-        Entity &sim = *f.caller;
         if (sim.person && sim.thread && sim.thread->input_waiting()) {
             route.state = Entity::Route::Idle;
             route.path.clear();
@@ -4284,24 +4365,57 @@ Exit goto_relative_walk(Frame &f, const uint8_t *op)
     Entity *in_way = nullptr;
     int fail_code = 1;
     Entity *fail_blocker = nullptr;
+    // A Sim on the spot is met where the spot is, not from afar: the original walks the whole way and its
+    // route fails only on arrival, if the spot is still taken. Ours asked and waited where the walker stood
+    // and failed there, so what the object's code does next began from afar. On the karaoke stage, whose
+    // spot in front of the lead part is where the singer stands, the order's "Listen" (pushed by "someone was
+    // using it") then walked 30 tiles from the studio car's drop-off, and a song ending meanwhile lost the
+    // order without a word: 28 and 32 of 64 signed Sims' orders on Studio Town's lot 84. The reference walks
+    // 27.5 to 31 s and fails beside the stage, so its "Listen" walks 5.4 to 5.6 s (the capture of 2026-12-04).
+    // So: a spot whose only fault is a Sim standing on it, more than a tile and a half off, is walked to,
+    // and the walk meets that Sim at its end as any Sim in the way, asked, waited for and given up on.
+    // Near it, as before. TS_STAGE_ROUTE_OLD=1: waited for from wherever the walker stands, as before.
+    static const bool stage_route_old = TS_ENV("TS_STAGE_ROUTE_OLD") != nullptr;
+    auto walk_to_taken_spot = [&](Entity &person_there) -> bool {
+        if (stage_route_old || !f.caller->person || !person_there.person)
+            return false;
+        int16_t px, py;
+        int pface, pentry = 0;
+        if (!slot_spot_scored(*obj, *f.caller, slot, px, py, pface, &pentry, vm, nullptr, nullptr, nullptr, nullptr, nullptr, true))
+            return false;
+        const int dx = px - f.caller->x16, dy = py - f.caller->y16;
+        if (dx * dx + dy * dy <= 24 * 24)
+            return false;
+        x = px, y = py, face = pface, entry = pentry;
+        if (TS_ENV("TS_QUEUE_WHY"))   // debug
+            std::printf("goto relative: #%d walks to its spot by #%d though #%d stands there\n", int(f.caller->id), int(obj->id),
+                        int(person_there.id));
+        return true;
+    };
+    bool walk_anyway = false;
     if (!slot_spot_scored(*obj, *f.caller, slot, x, y, face, &entry, vm, nullptr, &in_way, nullptr, &fail_code,
                           &fail_blocker)) {
         // A Sim standing on the one spot there is (a shopper on the register's customer side):
         // waited for, as the routing slots do, not given up on. The Vita's pet sale failed at the
         // register's "no spot" once, with someone on it (2026-10-31).
-        if (f.caller->person && in_way && in_way->person) {
+        if (f.caller->person && in_way && in_way->person && walk_to_taken_spot(*in_way))
+            walk_anyway = true;
+        else if (f.caller->person && in_way && in_way->person) {
             if (TS_ENV("TS_QUEUE_WHY"))   // debug
                 std::printf("goto relative: #%d's spot by #%d (location %d) has #%d on it\n", int(f.caller->id), int(obj->id),
                             location, int(in_way->id));
             return wait_for_spot(f, *in_way, failure_trees);
         }
-        if (TS_ENV("TS_QUEUE_WHY"))   // debug
-            std::printf("goto relative: no spot by #%d at (%d, %d) facing %d (location %d)\n", int(obj->id), obj->tile_x(),
-                        obj->tile_y(), int(obj->direction), location);
-        // The same search as a routing slot's, so the same reasons (FUN_005f76e0 builds a slot for it).
-        return route_failed(f, fail_code, fail_code == 8 || fail_code == 9 ? fail_blocker : nullptr, failure_trees);
+        if (!walk_anyway) {
+            if (TS_ENV("TS_QUEUE_WHY"))   // debug
+                std::printf("goto relative: no spot by #%d at (%d, %d) facing %d (location %d)\n", int(obj->id), obj->tile_x(),
+                            obj->tile_y(), int(obj->direction), location);
+            // The same search as a routing slot's, so the same reasons (FUN_005f76e0 builds a slot for it).
+            return route_failed(f, fail_code, fail_code == 8 || fail_code == 9 ? fail_blocker : nullptr, failure_trees);
+        }
     }
-    if (Entity *in_way = f.caller->person ? spot_taken(vm, *f.caller, x, y, f.caller->level) : nullptr) {
+    if (Entity *in_way = !walk_anyway && f.caller->person ? spot_taken(vm, *f.caller, x, y, f.caller->level) : nullptr;
+        in_way && !walk_to_taken_spot(*in_way)) {
         if (TS_ENV("TS_QUEUE_WHY"))   // debug
             std::printf("goto relative: #%d's spot by #%d is taken by #%d\n", int(f.caller->id), int(obj->id),
                         int(in_way->id));
@@ -5841,11 +5955,17 @@ Exit generic_call(Frame &f, const uint8_t *op)
         if (std::find(vm.build_buy_locks.begin(), vm.build_buy_locks.end(), int16_t(f.caller->id)) == vm.build_buy_locks.end())
             vm.build_buy_locks.push_back(int16_t(f.caller->id));
         vm.build_buy_enabled = false;
+        if (TS_ENV("TS_BUILD_LOCK_LOG"))   // debug: who shuts build and buy mode, and when
+            std::printf("build lock: tick %u #%d %s shuts build/buy (%zu holding) in %s ip %d\n", unsigned(vm.ticks), int(f.caller->id),
+                        f.caller->info ? f.caller->info->label.c_str() : "?", vm.build_buy_locks.size(), f.routine->name.c_str(), int(f.ip));
         break;
     case 11:
         vm.build_buy_locks.erase(std::remove(vm.build_buy_locks.begin(), vm.build_buy_locks.end(), int16_t(f.caller->id)),
                                  vm.build_buy_locks.end());
         vm.build_buy_enabled = vm.build_buy_locks.empty();
+        if (TS_ENV("TS_BUILD_LOCK_LOG"))
+            std::printf("build lock: tick %u #%d %s opens build/buy (%zu holding) in %s ip %d\n", unsigned(vm.ticks), int(f.caller->id),
+                        f.caller->info ? f.caller->info->label.c_str() : "?", vm.build_buy_locks.size(), f.routine->name.c_str(), int(f.ip));
         break;
     case 13:   // everyone else stops what they're doing with the stack object (FUN_0052c9b0)
         if (Entity *so = f.stack_object())

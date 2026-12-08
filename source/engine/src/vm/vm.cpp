@@ -21,6 +21,7 @@
 #include <cstring>
 #include <new>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <cstdio>
 #include <tuple>
@@ -1271,7 +1272,9 @@ int64_t Vm::iteration_limit() const
     return (n * n + int64_t(entities.size())) * 15 + 10000;
 }
 
-void Vm::load_lot()
+// The lot file's objects made and placed, as load_lot does before their code runs (nothing run yet). objects_only:
+// the people and the global objects left out (repair_missing_parts' copy of the file's placing).
+std::vector<Entity *> Vm::make_lot_objects(bool objects_only, const ShareArrival **arrival_out)
 {
     // As FreeSims does for Sims 1 lots: each saved object is created fresh
     // where the lot has it, keeping its saved id (saved data refers to
@@ -1333,8 +1336,12 @@ void Vm::load_lot()
         for (const ShareArrival &a : hood->arrivals)
             if (a.house == house && a.save_hash == 0)
                 arrival = &a;
+    if (arrival_out)
+        *arrival_out = arrival;
     std::vector<Entity *> made;
     for (const LotObject &o : lot.objects) {
+        if (objects_only && o.person)
+            continue;
         const ObjectInfo *info = content.object(o.guid);
         uint32_t resident = 0;
         if (arrival && o.person) {
@@ -1448,8 +1455,9 @@ void Vm::load_lot()
     // social menu's "Give Gift..." check (PersonGlobals 8457) looks for the objects of type 12 on
     // the lot and asks each one (its "CT - Offer on Menu") whether the Sim holds its token; with
     // none there, John's roses were never offered to Linda (the user, 2026-11-06 and -07).
-    for (Entity *e : add_missing_globals())
-        made.push_back(e);
+    if (!objects_only)
+        for (Entity *e : add_missing_globals())
+            made.push_back(e);
     group_parts();
     // A part the lot file lists without a place whose object's lead is on the lot goes where the
     // lead puts it: by its SubIndex from the lead's tile, turned with it (the original and FreeSO
@@ -1515,6 +1523,13 @@ void Vm::load_lot()
             e->dead = true;
         }
     made.erase(std::remove_if(made.begin(), made.end(), [](const Entity *e) { return e->dead; }), made.end());
+    return made;
+}
+
+void Vm::load_lot()
+{
+    const ShareArrival *arrival = nullptr;
+    std::vector<Entity *> made = make_lot_objects(false, &arrival);
     build_room_map();
     refresh_rooms();
     rooms_ready_ = true;   // from here on, objects' "room changed" code runs (refresh_rooms)
@@ -1710,6 +1725,48 @@ int Vm::free_unused_portals(const char *when)
     return freed;
 }
 
+// An object is marked in use (FlagOccupied, "standard multi-tile entry") by the code of whoever uses it, and freed
+// by the same code as it ends ("standard multi-tile exit"); nothing else frees it but the object's reset (the exe's
+// FUN_0053a310, sims.c 241144: its cleanup run, the mark and the use count cleared, its main started again). The
+// exe has no sweep for an object left marked, and its removal of a Sim (FUN_0052bfc0) frees nothing they used; it
+// never opens a lot with someone half way through an object, as its saves of a lot with no family never hold
+// anyone. Ours drops everyone's code at once in two places, taking every person off the lot: a visit to a lot that has a
+// save starts it afresh (load_state's `fresh`), and a lot opened from the map is cleared for building. A save
+// made with someone half way through an object's routine then left that object marked for good, its menu empty:
+// Studio Town's music video set, a townie mid-shoot in a save of lot 87 (the release opened Studio Town's lots
+// live from the map and saved them so), every part in use on every visit after, "nothing to do" (a player's
+// report, 2026-12-07). With nobody left on the lot nobody's code can be in anything, so every mark goes, as the
+// reset would have taken it. TS_IN_USE_LEFT_OLD=1: left as saved.
+int Vm::free_all_in_use(const char *when)
+{
+    if (TS_ENV("TS_IN_USE_LEFT_OLD"))
+        return 0;
+    // (An object whose code an object left running is in, a controller's, keeps its mark: that code will free it.)
+    std::unordered_set<const Entity *> used;
+    for (auto &up : entities)
+        if (!up->dead && up->thread)
+            for (const Frame &f : up->thread->stack)
+                if (f.callee && f.callee != up.get())
+                    used.insert(f.callee);
+    int freed = 0;
+    for (auto &up : entities) {
+        Entity &e = *up;
+        if (e.dead || e.person || !e.flag(FlagOccupied))
+            continue;
+        bool in_code = used.count(&e) != 0;
+        for (const Entity *part : e.group)
+            in_code = in_code || (part && used.count(part) != 0);
+        if (in_code)
+            continue;
+        e.set_flag(FlagOccupied, false);
+        if (freed++ < 3 || TS_ENV("TS_CLEAR_LOG"))
+            std::printf("in use with nobody left on the lot (%s): #%d %s freed\n", when, int(e.id), e.info ? e.info->label.c_str() : "?");
+    }
+    if (freed > 3)
+        std::printf("in use with nobody left on the lot (%s): %d parts freed in all\n", when, freed);
+    return freed;
+}
+
 void Vm::collect_free_ids()
 {
     free_ids_.clear();
@@ -1741,11 +1798,18 @@ void Vm::store_people()
     }
     // The family's phone and baby flags, from the home lot's objects' category (object data 59: 1 a phone, 9 a baby).
     if (Family *fam = hood->family_in_house(house); fam && !TS_ENV("TS_FAMILY_FLAGS_OLD")) {
+        // The exe's census (FUN_0052ca90, sims.c 230052) asks a phone to be placed on the lot, and counts a baby
+        // wherever it is. Ours asked both to be placed until 2026-12-07: a baby not placed at the save left "no
+        // baby", letting Propose, Move In and Invite Home through. TS_FAMILY_BABY_PLACED_OLD=1: both placed, as before.
+        static const bool baby_placed_old = TS_ENV("TS_FAMILY_BABY_PLACED_OLD") != nullptr;
         int flags = fam->flags & ~3;
         for (const auto &e : entities)
-            if (!e->dead && !e->person && e->in_world()) {
+            if (!e->dead && !e->person) {
                 const int16_t category = e->data[59];
-                flags |= category == 1 ? 1 : category == 9 ? 2 : 0;
+                if (category == 1 && e->in_world())
+                    flags |= 1;
+                else if (category == 9 && (!baby_placed_old || e->in_world()))
+                    flags |= 2;
             }
         fam->flags = flags;
     }
@@ -1916,6 +1980,109 @@ void Vm::end_trip_here()
 // while they visited it on a trip (saves of visited lots aren't written any more; older ones
 // are): taken off the lot, as the trip's end took them home. Townies, NPCs and the lot's own
 // family stay. Returns how many went.
+int Vm::clear_for_building()
+{
+    // The exe, opening a lot with no family from the neighbourhood (FUN_004565e0: every lot but Downtown's
+    // and Studio Town's), runs FUN_00531a70 once the house is read: the list of objects shutting build and
+    // buy mode emptied (generic call 10's, world + 0x38), every person removed (FUN_0052eb50), and each
+    // other object by its OBJD ResetLotAction: 1 reset (its vtable 0x40), 2 removed (FUN_0052bfc0). The
+    // lot's Load entries run before it, with global 32 still 0: Unleashed's "Controller - Unleashed -
+    // Buy/Build Mode" ("load - dbb") shuts build and buy on a community lot then, and only this lets it
+    // open again.
+    build_buy_locks.clear();
+    build_buy_enabled = true;
+    std::vector<Entity *> all;
+    for (auto &e : entities)
+        if (!e->dead)
+            all.push_back(e.get());
+    int people = 0;
+    // The lots the exe never clears, Downtown's (21-30) and Studio Town's (81-89), are cleared by ours (the caller)
+    // only because our saves of them held a visit: people, their meals and socials, "go here" markers. What the
+    // catalogues sell keeps its place there. Studio Town's sets are marked ResetLotAction 2 (Director's Turf's
+    // sound stage, the Walk of Fame's runway, Electro's laboratory), and the clear took them, out of the lots' own
+    // files too (82 and 83's sound stage, 86 and 89's runway): the lot opened to build on and left with Save, its
+    // save had no set, nor had every visit after it (found 2026-12-07 on the PC, after a player's report of an
+    // object gone from a Studio Town lot). A catalogue object: one with a catalogue function (OBJD FunctionFlags),
+    // or a part of a many-tile one (its MasterID); what a visit leaves has neither. TS_CLEAR_AREA_SETS_OLD=1: taken
+    // there too, as before.
+    const bool area_lot = (house >= 21 && house <= 30) || (house >= 81 && house <= 89);
+    const bool keep_sold = area_lot && !TS_ENV("TS_CLEAR_AREA_SETS_OLD");
+    auto sold = [](const Entity &e) {
+        return e.info && (e.info->objd.get(Objd::FunctionFlags) != 0 || e.info->objd.get(Objd::MasterID) != 0);
+    };
+    for (Entity *e : all) {
+        if (e->dead)
+            continue;   // (gone with another: a part, or held by someone removed)
+        const int action = e->person || !e->info ? 0 : int(e->info->objd.get(Objd::ResetLotAction));
+        if (e->person) {
+            std::printf("lot cleared for building: %s #%d removed\n", e->info ? e->info->label.c_str() : "?", int(e->id));
+            remove_now(*e);
+            people++;
+        } else if (action == 2 && keep_sold && sold(*e)) {
+            if (TS_ENV("TS_CLEAR_LOG"))
+                std::printf("lot cleared for building: %s #%d kept (reset lot action 2, a catalogue object on lot %d)\n",
+                            e->info->label.c_str(), int(e->id), int(house));
+        } else if (action == 2) {
+            if (TS_ENV("TS_CLEAR_LOG"))   // debug: what else the clear takes
+                std::printf("lot cleared for building: %s #%d removed (reset lot action 2)\n", e->info->label.c_str(), int(e->id));
+            remove_now(*e);
+        } else if (action == 1 && e->thread) {   // started again: what it was doing dropped, main from the start
+            if (TS_ENV("TS_CLEAR_LOG"))
+                std::printf("lot cleared for building: %s #%d started again (reset lot action 1)\n", e->info->label.c_str(), int(e->id));
+            e->thread->stack.clear();
+            e->thread->queue.clear();
+            e->run_entry(*this, 1, false);
+        }
+    }
+    finish_removals();
+    free_all_in_use("the lot cleared for building");   // (with every person gone: a set a save kept marked, kept above)
+    // Then every door left open is shut. A door opens and shuts by its walker's code (the DoorGlobals portal routine,
+    // on the walker's thread, calls the door's own "set door open" with 1, then with 0 once through). A door's
+    // ResetLotAction is 0, so the exe's clear leaves doors as they are; but the exe never saves a visited lot, so
+    // it never opens one with a door open. Ours did (saves made with visitors on the lot): the walker taken away
+    // above, or one gone before the save, and the door stayed drawn open with nobody in it, the wall's opening
+    // empty and the room seen through it (lot 25 on the test Vita, 2026-12-04: two executive doors with a Sim in
+    // each, and an inside door with nobody). With nobody left on the lot no door is being gone through, so each
+    // door-bit object drawn open runs its own routine with 0, as its walker would have: as its init leaves it.
+    // (Part of the clear, so TS_EDIT_LOT_CLEAR_OLD=1, which skips the clear, leaves them open as before.)
+    constexpr uint16_t kDoorBit = 1 << 15;   // OBJD flag field 2's door bit (as the rooms' lighting reads it)
+    std::vector<Entity *> doors;
+    for (auto &up : entities) {
+        Entity *d = up.get();
+        if (d->dead || d->person || !d->thread || !(uint16_t(d->value(VarFlagField2)) & kDoorBit) || d->data[VarGraphic] == 0)
+            continue;
+        bool known = false;   // (once per door: its parts are shut together)
+        for (const Entity *k : doors)
+            known = known || std::find(k->group.begin(), k->group.end(), d) != k->group.end();
+        if (!known)
+            doors.push_back(d);
+    }
+    for (Entity *d : doors) {
+        CodeOwner owner;
+        const Routine *shut = d->tree_by_name(*this, "set door open", owner);
+        const int before = d->data[VarGraphic];
+        if (!shut) {   // (no such routine: left as it is)
+            if (TS_ENV("TS_CLEAR_LOG"))
+                std::printf("lot cleared for building: %s #%d picture %d, no routine to shut it\n", d->info ? d->info->label.c_str() : "?",
+                            int(d->id), before);
+            continue;
+        }
+        Frame f;   // its own routine, with 0: every part's picture to shut, and what goes with it
+        f.routine = shut;
+        f.caller = f.callee = d;
+        f.stack_id = int16_t(d->id);
+        f.owner = owner;
+        f.args.assign(4, 0);
+        d->thread->run_now(std::move(f));
+        for (Entity *part : d->group.empty() ? std::vector<Entity *>{d} : d->group)
+            if (part && !part->dead)
+                part->set_flag(FlagOccupied, false);   // (in use by a walker: freed, as its routine's end would)
+        std::printf("lot cleared for building: %s #%d shut (picture %d -> %d)\n", d->info ? d->info->label.c_str() : "?",
+                    int(d->id), before, int(d->data[VarGraphic]));
+    }
+    return people;
+}
+
 int Vm::remove_visiting_families()
 {
     if (!hood)
@@ -2680,6 +2847,163 @@ void Vm::group_parts()
                 e->group = parts;
 }
 
+// A lot's save is loaded from its own list of objects, never from the lot's file again. A part the file has that
+// a build failed to make was therefore missing from every save written by it, for good, even once the file's loader
+// was put right: lot 28's two straight staircases, their top landings ("Hi Pad") and two stubs having no cell in
+// the file's grids, weren't made before 5c6f4bc (2026-11-18), and the owner's console has kept loading its save of
+// the lot without them ever since. "Go Upstairs" walks to the foot pad and looks for the object's other pad; with
+// none it comes back round to the foot and plays the way down where it stands (2026-12-08 read of lot 28).
+//
+// So, on loading a save: a part is made again only when all of these hold. The lot file's own loader (run here on
+// a copy, objects only: make_lot_objects) makes it as part of an object; another part of that same object is in
+// the save, under the same id and GUID (the object the player kept); and the save's object has no part of that
+// kind (its GUID: each part of an object is its own). An object the player sold has no part in the save and isn't brought back; one bought since has
+// its own ids, or every part already in place. A save whose objects are whole makes nothing, and the file isn't
+// read through at all unless some file part of a kind the save has is missing from it. The part goes where the
+// file's loader put it, or, if the player moved the object, where its SubIndex puts it from the saved part.
+// The next save writes the parts made, so it happens once. TS_SAVE_PARTS_OLD=1: not.
+std::vector<Entity *> Vm::repair_missing_parts(std::vector<bool> &restored)
+{
+    restored.clear();
+    std::vector<Entity *> added;
+    if (TS_ENV("TS_SAVE_PARTS_OLD") || lot.objects.empty())
+        return added;
+    std::unordered_map<uint16_t, Entity *> saved;
+    for (auto &up : entities)
+        if (!up->dead && up->info)
+            saved[uint16_t(up->id)] = up.get();
+    auto kept = [&](uint16_t id, uint32_t guid) -> Entity * {
+        auto it = saved.find(id);
+        return it != saved.end() && it->second->info->guid == guid ? it->second : nullptr;
+    };
+    auto multi = [](const ObjectInfo *info) {
+        return info && info->objd.get(Objd::MasterID) != 0 && info->objd.get(Objd::SubIndex) != 0xffff;
+    };
+    // The cheap look first: a file part of a multi-tile kind missing from the save, of a kind the save has.
+    std::set<std::tuple<std::string, uint64_t, uint16_t>> kinds_kept;
+    std::vector<const LotObject *> lacking;
+    for (const LotObject &o : lot.objects) {
+        const ObjectInfo *info = o.person ? nullptr : content.object(o.guid);
+        if (!multi(info))
+            continue;
+        if (kept(o.id, o.guid))
+            kinds_kept.insert({ info->ref.path, info->ref.offset, info->objd.get(Objd::MasterID) });
+        else
+            lacking.push_back(&o);
+    }
+    bool worth = false;
+    for (const LotObject *o : lacking) {
+        const ObjectInfo *info = content.object(o->guid);
+        worth = worth || kinds_kept.count({ info->ref.path, info->ref.offset, info->objd.get(Objd::MasterID) }) != 0;
+    }
+    if (!worth)
+        return added;
+    // The file's objects as its loader makes and places them, on a copy of the game with nobody in it.
+    const auto copy_started = std::chrono::steady_clock::now();
+    const auto copy = std::make_unique<Vm>(content, lot, nullptr, house, characters);   // (on the heap: a Vm is big)
+    const std::vector<Entity *> from_file = copy->make_lot_objects(true);
+    if (TS_ENV("TS_PARTS_LOG"))   // debug
+        std::printf("parts: the lot's file made on a copy in %.1f ms (%lu objects)\n",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copy_started).count(),
+                    (unsigned long)from_file.size());
+    std::set<const Entity *> done;
+    for (Entity *f : from_file) {
+        if (f->dead || f->person || !multi(f->info) || done.count(f))
+            continue;
+        const std::vector<Entity *> object = f->group.empty() ? std::vector<Entity *>{ f } : f->group;
+        for (Entity *part : object)
+            done.insert(part);
+        // The saved object: the one a part of it with the same id and GUID is in (all such parts in the same one).
+        Entity *anchor = nullptr, *anchor_file = nullptr;
+        bool split = false;
+        for (Entity *part : object)
+            if (Entity *s = kept(uint16_t(part->id), part->info->guid)) {
+                if (!anchor) {
+                    anchor = s;
+                    anchor_file = part;
+                } else if (s != anchor && std::find(anchor->group.begin(), anchor->group.end(), s) == anchor->group.end()) {
+                    split = true;
+                }
+            }
+        if (TS_ENV("TS_PARTS_LOG")) {   // debug: each object of the file, as its loader grouped it, against the save
+            std::printf("parts: file object of #%d %s, %lu parts:", int(f->id), f->info->label.c_str(), (unsigned long)object.size());
+            for (Entity *part : object)
+                std::printf(" #%d%s", int(part->id), kept(uint16_t(part->id), part->info->guid) ? "" : "(not in the save)");
+            std::printf("; saved object #%d%s\n", anchor ? int(anchor->id) : 0, split ? " (split)" : "");
+        }
+        if (!anchor || split)
+            continue;
+        std::vector<Entity *> whole = anchor->group.empty() ? std::vector<Entity *>{ anchor } : anchor->group;
+        const bool moved = anchor->x16 != anchor_file->x16 || anchor->y16 != anchor_file->y16 || anchor->level != anchor_file->level ||
+                           anchor->direction != anchor_file->direction;
+        std::vector<Entity *> made_here;
+        for (Entity *part : object) {
+            if (kept(uint16_t(part->id), part->info->guid))
+                continue;
+            const uint16_t sub = part->info->objd.get(Objd::SubIndex);
+            // (Each part of an object is its own kind, its own GUID: a staircase's stubs share their SubIndex with the
+            // parts under them, a storey apart.)
+            if (std::any_of(whole.begin(), whole.end(), [&](const Entity *w) { return w->info && w->info->guid == part->info->guid; })) {
+                if (TS_ENV("TS_PARTS_LOG"))
+                    std::printf("parts: #%d %s not made: the saved object has that part\n", int(part->id), part->info->label.c_str());
+                continue;
+            }
+            const auto file = std::find_if(lot.objects.begin(), lot.objects.end(), [&](const LotObject &o) { return o.id == uint16_t(part->id); });
+            if (file == lot.objects.end())
+                continue;
+            int16_t x16 = part->x16, y16 = part->y16;
+            int8_t level = part->level;
+            int direction = part->direction;
+            if (moved) {   // from the saved part, by the SubIndexes (as load_lot places a part from its lead)
+                auto turned = [](uint16_t s, int dir, int &rx, int &ry) {
+                    const int ox = int8_t(s >> 8), oy = int8_t(s & 0xff);
+                    rx = ox, ry = oy;
+                    switch ((dir / 2) % 4) {
+                    case 1: rx = -oy; ry = ox; break;
+                    case 2: rx = -ox; ry = -oy; break;
+                    case 3: rx = oy; ry = -ox; break;
+                    default: break;
+                    }
+                };
+                int ax, ay, px, py;
+                turned(anchor->info->objd.get(Objd::SubIndex), anchor->direction, ax, ay);
+                turned(sub, anchor->direction, px, py);
+                x16 = int16_t((anchor->tile_x() - ax + px) * 16 + 8);
+                y16 = int16_t((anchor->tile_y() - ay + py) * 16 + 8);
+                level = int8_t(anchor->level + int16_t(part->info->objd.get(Objd::LevelOffset)) -
+                               int16_t(anchor->info->objd.get(Objd::LevelOffset)));
+                direction = anchor->direction;
+            }
+            if (level < 1 || level > kLotLevels) {
+                if (TS_ENV("TS_PARTS_LOG"))
+                    std::printf("parts: #%d %s not made: level %d\n", int(part->id), part->info->label.c_str(), int(level));
+                continue;
+            }
+            const uint16_t id = saved.count(uint16_t(part->id)) ? 0 : uint16_t(part->id);   // (its id taken since: a new one)
+            Entity *e = create(*part->info, file->x, file->y, file->level, file->direction(), id);
+            if (!e)
+                continue;
+            if (file->restored)
+                restore_saved(*e, *file);
+            e->direction = direction;
+            e->set_position(x16, y16, level);
+            saved[uint16_t(e->id)] = e;
+            made_here.push_back(e);
+            added.push_back(e);
+            restored.push_back(file->restored);
+            std::printf("save: #%d %s made again from the lot's file (#%d there; its object #%d kept the rest%s) at (%d, %d) level %d\n",
+                        int(e->id), e->info->label.c_str(), int(part->id), int(anchor->id), moved ? ", moved" : "", e->tile_x(),
+                        e->tile_y(), int(e->level));
+        }
+        if (!made_here.empty()) {
+            whole.insert(whole.end(), made_here.begin(), made_here.end());
+            for (Entity *w : whole)
+                w->group = whole;
+        }
+    }
+    return added;
+}
+
 void Vm::tick_stopped(int mode)
 {
     globals[19] = int16_t(mode);
@@ -2743,6 +3067,15 @@ void Vm::tick()
                 for (size_t k = 0; k < o->attributes.size() && k < 16; k++)
                     std::printf(" %d", int(o->attributes[k]));
                 std::printf("\n");
+                if (fl != lf && TS_ENV("TS_WATCH_WHO"))   // debug (with TS_WATCH_OBJ): at a change of its flags, each Sim's code then
+                    for (const auto &e : entities)
+                        if (e->thread && !e->thread->stack.empty() && !e->dead) {
+                            std::string s;
+                            for (const Frame &f : e->thread->stack)
+                                s += std::string(" > ") + (f.routine ? f.routine->name : "?") + "@" + std::to_string(f.ip);
+                            if (e->person || s.find("Music") != std::string::npos || e.get() == o)
+                                std::printf("  who: #%d %s:%s\n", int(e->id), e->info ? e->info->label.c_str() : "?", s.c_str());
+                        }
             }
             lx = o->x16, ly = o->y16, lc = c, ld = int(o->dead), lf = fl, la = o->attributes, lg = g;
         }
@@ -3202,6 +3535,23 @@ bool Vm::in_pool(const Entity &e) const
     if (lake_old || l < 0 || l >= kLotLevels || lot.floors[l].empty())
         return true;
     return lot.floor(e.tile_x(), e.tile_y(), l) != kFloorWater;
+}
+
+// An animal is never a swimmer. In the original no animal is ever in a pool's water: its planner keeps a
+// walker in the room it stands in (FUN_0060e690, sims.c 410839), the pool is a room of its own, and the
+// only ways in and out, the ladder, the diving board and the slide, each refuse an animal in their portal
+// routine (person data 65 > 1, then "fail portal call"; the ladder's in and out parts share it, so neither
+// way). Ours made a swimmer of whoever stood in a pool's room, so an animal that got onto pool water (a walk
+// planned before the pool was dug, then planned again from the water) had land solid to it and only the
+// ladder, which refused it, as a way out: it stayed there for good (a user's report). Now an animal in a
+// pool's water has nothing solid to it and walks out, and on land the pool is solid to it as to any walker.
+// People: as before. TS_ANIMAL_WATER_OLD=1: a swimmer, as before.
+int Vm::water_walker(const Entity &e) const
+{
+    if (!in_pool(e))
+        return 0;
+    static const bool old = TS_ENV("TS_ANIMAL_WATER_OLD") != nullptr;
+    return !old && e.person && pet_kind(e) ? 2 : 1;
 }
 
 const std::vector<std::string> &Vm::moves(const Entity &e) const
