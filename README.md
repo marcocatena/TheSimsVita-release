@@ -43,12 +43,16 @@ All taken on a PS Vita, at its own 960 × 544.
   pinch to zoom and twist to rotate; the right stick moves the view. A bar along the bottom always
   shows what each button does right then. Remastered mode buttons, a battery saver setting, and up to
   60 fps (or a steady 30, your choice).
+- **Catalogue search** in buy and build mode: by name, kind or description, in every language.
+- **Eyedropper** in build mode: pick up a wall, floor or terrain from the lot and keep laying it.
+- **Follow a Sim:** hold their portrait and the camera follows them.
+- **A controls guide** in Options › Controls, and a bigger live panel for easier tapping.
 - **Saves:** every lot saved on the memory card, with autosave.
 - **Ad hoc Share:** send a lot, with its family, from one Vita to another nearby (no internet
   needed). Custom content used on the lot can go with it. From the internet button on a town's map.
-- **To and from the PC game:** export a family from the Vita's neighbourhood map for the PC version
-  (Legacy Collection) and import the PC game's family files (`.FAM`) on the Vita (see
-  [Moving families between the Vita and the PC](#moving-families-between-the-vita-and-the-pc)).
+- **To and from the PC game:** export a family or a lot from any town's map for the PC game, and
+  import the PC game's family and lot files on the Vita (see
+  [Moving families and lots between the Vita and the PC](#moving-families-and-lots-between-the-vita-and-the-pc)).
 - **Eighteen languages:** English (US and UK), French, German, Italian, Spanish, Dutch, Danish,
   Swedish, Norwegian, Finnish, Portuguese, Polish, Japanese, Chinese (Simplified and Traditional),
   Korean and Thai, with the game's own fonts for each. The game asks at its first start; change it
@@ -121,6 +125,8 @@ Install the new VPK over the old one. Your saves and options are kept: they live
 | Zoom | D-pad ← / → | Pinch |
 | Floor up / down | D-pad ↑ / ↓ | — |
 | Live, buy and build mode | △ (in turn) | The mode buttons |
+| Walls down, cut away, up | □ twice | — |
+| Follow a Sim | — | Hold their face |
 
 The bar along the bottom always shows what the buttons do at that moment.
 
@@ -131,6 +137,10 @@ and camera speed, free will, hints and more, saving, and going back to the neigh
 
 - **Language:** asked for at the first start; after that in Options › Game › Language (restart the
   game for a change to take effect; the first start in a new language indexes the game's files again).
+- **Live panel size:** Options › Display › Live panel size: 1x, 1.2x or 1.5x, for bigger buttons.
+- **Voice volume:** Options › Sound has its own slider for the Sims' voices, beside music, sound
+  effects and ambience.
+- **Controls guide:** Options › Controls › Controls guide shows what every button, tap and gesture does.
 - **FPS counter:** Options › Display › FPS counter shows or hides the frame rate at the top of the
   screen.
 - **Frame rate:** Options › Display › Frame rate: **Target 60 fps** (the default; a busy lot runs what it
@@ -156,41 +166,43 @@ original setting unless you change it; **Set to Default** puts them all back.
 | Community bug fixes | on, off: fixes for bugs in the original game that the community made as patch files, done in the engine |
 | Kids make quick meals | off (original), on: children make a quick meal from the fridge and cook it in a microwave or toaster oven, after the community's mod |
 
-## Moving families between the Vita and the PC
+## Moving families and lots between the Vita and the PC
 
 The Vita's saves (`ux0:data/TheSimsVita/saves/`) are in the port's own format, so the PC game can't
-open them directly. Families and their lots move between the two as the PC game's own family files
-(`.FAM`), the same files its Import Family / Export Family buttons use.
+open them directly. Families and lots move between the two as the PC game's own files, the same ones
+its Import and Export buttons use.
 
-On the PC, the Legacy Collection keeps them in
-`%USERPROFILE%\Saved Games\Electronic Arts\The Sims 25\UserData\` (the folders `Export`, `Import`
-and `Houses`). Connect the Vita as in [Installing](#installing) (VitaShell, **SELECT**) to copy files.
+On the PC, the game keeps them in its `UserData` folder (the folders `Export`, `Import` and `Houses`):
+
+- Legacy Collection: `%USERPROFILE%\Saved Games\Electronic Arts\The Sims 25\UserData\`
+- Complete Collection: `UserData` in the install folder, usually `C:\Program Files (x86)\Maxis\The Sims\UserData\`
+
+Connect the Vita as in [Installing](#installing) (VitaShell, **SELECT**) to copy files.
 
 ### From the Vita to the PC
 
-1. On the Vita, go to the neighbourhood map and press the **Export** button on its bar (beside the
-   Ad hoc Share button). Choose the lot.
-2. The game writes the file to `ux0:data/TheSimsVita/Export/`:
-   - a lot with a family: `<Family>_<number>.FAM` (e.g. `Newbie_1.FAM`);
-   - an empty lot: `HouseNN.iff`, the house alone.
-3. Copy it to the PC:
-   - a `.FAM` goes into the PC game's `UserData\Import` folder. Start the PC game and use
-     **Import Family** on its neighbourhood screen;
-   - a `HouseNN.iff` goes into the PC game's `UserData\Houses` folder, in place of the file of the
-     same name (back that file up first).
+1. On the Vita, open the map of the town the lot is in and press the **Export** button on its bar.
+   Choose the lot.
+2. The game writes the file to `ux0:data/TheSimsVita/Export/` and says what to do with it:
+   - a lot with a family: `<Family>_<number>.FAM` (Magic Town's families: `.MTF`). Copy it into the
+     PC game's `UserData\Import` folder and use **Import Family** on the PC;
+   - a lot nobody lives on: the PC game's lot file for its town, e.g. `L21.dtl` for a Downtown lot.
+     Copy it into the PC game's `UserData\Import` folder and use the Import button on that town's
+     map on the PC.
 
 The file carries the house as it stands on the Vita: walls and wall coverings, floors, fences,
-terrain, grass, pools and water, with the objects and the family.
+terrain, grass, pools and water, with the objects and the family, and the lot's own pictures.
 
 ### From the PC to the Vita
 
 1. On the PC, the game writes a family's file each time its lot is saved:
-   `UserData\Export\<Family>_<number>.FAM`.
-2. Copy that file to `ux0:data/TheSimsVita/Import/` on the Vita (make the folder if it isn't there).
-3. On the Vita, open the main neighbourhood's map. The **Import** button on its bar lights up when a
-   file is waiting: press it, and the game shows the family and the lot it will move into (the lot
-   number kept in its file; a family living there is moved out to the family bin) and asks before
-   doing it. With no file waiting, the same button undoes the last import.
+   `UserData\Export\<Family>_<number>.FAM`. A town's Export button writes that town's lot files.
+2. Copy the file to `ux0:data/TheSimsVita/Import/` on the Vita (make the folder if it isn't there).
+3. On the Vita, open the map it belongs to: the neighbourhood for families and its own lots,
+   otherwise the lot's town (Magic Town for `.MTF` families). The **Import** button on its bar
+   lights up when a file is waiting: press it, and the game shows what it will bring in and where
+   (a family living there is moved out to the family bin) and asks before doing it. With no file
+   waiting, the same button undoes the last import.
 
 ### Backing up the Vita's saves
 
@@ -205,9 +217,9 @@ it back.
 | `ux0:data/TheSimsVita/saves/` | Your saved lots and neighbourhoods. **Back this folder up**; delete a lot's `.sav` to start it afresh |
 | `ux0:data/TheSimsVita/options.txt` | Your options |
 | `ux0:data/TheSimsVita/Downloads/` | Optional: more custom content (`.iff` / `.far` objects, skins, walls, floors), read at every start |
-| `ux0:data/TheSimsVita/Export/` | Families exported for the PC game (copy them to the PC game's `UserData/Import`) |
-| `ux0:data/TheSimsVita/Import/` | Families from the PC game (its `UserData/Export/*.FAM`): the Import button on the neighbourhood's bar brings them in |
-| `ux0:data/TheSimsVita/index.cache` | The index of the game's files (made again if deleted) |
+| `ux0:data/TheSimsVita/Export/` | Families and lots exported for the PC game (copy them to the PC game's `UserData/Import`) |
+| `ux0:data/TheSimsVita/Import/` | Families and lots from the PC game: the Import button on a map's bar brings them in |
+| `ux0:data/TheSimsVita/index*.cache` | The index of the game's files, one per language (made again if deleted) |
 | `ux0:data/TheSimsVita/log.txt` | The last session's log; earlier ones are in `logs/` |
 | `ux0:data/TheSimsVita/ui/` | Optional: your own interface pictures, used instead of the built-in ones |
 | `ux0:data/RetroFlow/COVERS/Homebrew/TSVITA001.png` | Written by the app at start when RetroFlow Launcher is installed: the game's cover there (also in `Sony - PlayStation Vita/` if that folder exists) |
